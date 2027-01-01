@@ -264,6 +264,21 @@ describe("ensureNativeHandle", () => {
 });
 
 describe("nativeHandleFor", () => {
+  it.each([
+    { extraArgs: "-oProxyJump=relay" },
+    { extraArgs: '-o "ProxyJump relay"' },
+    { extraArgs: "-J alice@relay", password: "destination-only" },
+    { extraArgs: "-F custom.config" },
+    { authType: "interactive" },
+    { authType: "password" },
+  ])("keeps OpenSSH-only profiles on the authorized helper (%#)", async (options) => {
+    backend = "native";
+    const workspace = env({ connection: { host: "example.com", ...options } });
+    expect(await nativeHandleFor(workspace)).toBeUndefined();
+    expect(connect).not.toHaveBeenCalled();
+    expect(requestPrompt).not.toHaveBeenCalled();
+  });
+
   it("answers nothing while the preference asks for the helper", async () => {
     expect(await nativeHandleFor(env())).toBeUndefined();
     expect(connect).not.toHaveBeenCalled();

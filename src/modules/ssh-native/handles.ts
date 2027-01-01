@@ -70,8 +70,17 @@ export function ensureNativeHandle(
 }
 
 async function openHandle(env: RemoteWorkspaceEnv, signal: AbortSignal): Promise<NativeHandleState> {
+  // OpenSSH owns custom routes and interactive challenges. The native client
+  // cannot apply arbitrary options or isolate credentials for each jump.
+  const profile = env.connection;
+  if (profile.extraArgs?.trim() || profile.authType === "interactive") {
+    return { kind: "unavailable", error: { code: "config", message: t("ssh.filesystemBackend.helper") } };
+  }
   const connection = env.connection.credentialId ? await resolveSshCredentials(env.connection) : env.connection;
   signal.throwIfAborted();
+  if (connection.authType === "password" && !connection.password) {
+    return { kind: "unavailable", error: { code: "config", message: t("ssh.filesystemBackend.helper") } };
+  }
   const ask = async (message: string, confirm: boolean) => {
     const answer = await requestSshPrompt(message, confirm, signal);
     return signal.aborted ? null : answer;
@@ -99,7 +108,7 @@ async function openHandle(env: RemoteWorkspaceEnv, signal: AbortSignal): Promise
       }
     }
     if (!session) {
-      if (connection.identityFile) {
+      if (connection.identityFile && connection.authType !== "password") {
         const passphrase = await ask(t("ssh.prompt.passphraseFor", { path: connection.identityFile }), false);
         if (passphrase === null) throw authenticationFailure;
         credentials = credentials.map((credential) => credential.kind === "privateKey"
