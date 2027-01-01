@@ -26,15 +26,25 @@ awk -F: '$3 != 65534' /etc/passwd >> /run/passwd
 mount --bind /run/passwd /etc/passwd
 ssh-keygen -q -t ed25519 -N '' -f /run/host
 runuser -u sshfixture -- ssh-keygen -q -t ed25519 -N fixture-only -f /tmp/fixture/client
+runuser -u sshfixture -- ssh-keygen -q -t ed25519 -N relay-only -f /tmp/fixture/relay
+cat /tmp/fixture/{client,relay}.pub > /tmp/fixture/authorized_keys
+chown 65534:65534 /tmp/fixture/authorized_keys
 printf '127.0.0.1,127.0.0.2 %s\n' "$(cat /run/host.pub)" > /run/known_hosts
 cat > /run/ssh-client <<'EOF'
 User sshfixture
-IdentityFile /tmp/fixture/client
 IdentitiesOnly yes
 StrictHostKeyChecking yes
 UserKnownHostsFile /run/known_hosts
 GlobalKnownHostsFile /dev/null
 ConnectTimeout 3
+Host relay
+    HostName 127.0.0.1
+    IdentityFile /tmp/fixture/relay
+Host target
+    HostName 127.0.0.2
+    ProxyJump relay
+Host !relay *
+    IdentityFile /tmp/fixture/client
 EOF
 cat > /run/ssh-server <<'EOF'
 ListenAddress 127.0.0.1
@@ -42,8 +52,11 @@ ListenAddress 127.0.0.2
 HostKey /run/host
 AllowUsers sshfixture
 AuthenticationMethods publickey
-AuthorizedKeysFile /tmp/fixture/client.pub
-DisableForwarding yes
+AuthorizedKeysFile /tmp/fixture/authorized_keys
+AllowTcpForwarding local
+PermitOpen 127.0.0.2:22
+AllowAgentForwarding no
+X11Forwarding no
 PermitTTY no
 ForceCommand /bin/true
 EOF

@@ -105,7 +105,14 @@ pub(super) struct BootstrapAuth {
 #[derive(Default)]
 struct Answers {
     cancelled: bool,
-    key: Option<(String, String)>,
+    keys: Vec<KeyAnswer>,
+}
+
+const MAX_BOOTSTRAP_KEYS: usize = 8;
+
+struct KeyAnswer {
+    message: String,
+    value: String,
     reusable: bool,
 }
 
@@ -115,7 +122,9 @@ impl BootstrapAuth {
             attempts.password = attempts.password_rejected;
         }
         if let Ok(mut answers) = self.answers.lock() {
-            answers.reusable = true;
+            for key in &mut answers.keys {
+                key.reusable = true;
+            }
         }
     }
 
@@ -135,25 +144,31 @@ impl BootstrapAuth {
                 .strip_prefix("Enter passphrase for key '")
                 .and_then(|path| path.strip_suffix("':"))
                 .is_some_and(unambiguous_key);
-        if key && answers.reusable {
-            if let Some((previous, value)) = &answers.key {
-                if previous == message {
-                    let value = value.clone();
-                    answers.reusable = false;
-                    return Some(value);
+        if key {
+            if let Some(index) = answers.keys.iter().position(|key| key.message == message) {
+                let entry = &mut answers.keys[index];
+                if entry.reusable {
+                    entry.reusable = false;
+                    return Some(entry.value.clone());
                 }
+                // A second question for this key in one process means the first answer failed.
+                answers.keys.swap_remove(index);
             }
         }
         drop(answers);
         let value = prompt();
         let mut answers = self.answers.lock().ok()?;
         if let Some(value) = &value {
-            if key && !value.is_empty() {
-                answers.key = Some((message.to_owned(), value.clone()));
-                answers.reusable = false;
+            if key && !value.is_empty() && answers.keys.len() < MAX_BOOTSTRAP_KEYS {
+                answers.keys.push(KeyAnswer {
+                    message: message.to_owned(),
+                    value: value.clone(),
+                    reusable: false,
+                });
             }
         } else {
             answers.cancelled = true;
+            answers.keys.clear();
         }
         value
     }
@@ -214,7 +229,12 @@ mod tests {
                         return Some(value);
                     }
                     calls.fetch_add(1, Ordering::SeqCst);
-                    (!confirm && !cancel).then(|| "fixture-only".to_owned())
+                    let value = if message.contains("/tmp/fixture/relay") {
+                        "relay-only"
+                    } else {
+                        "fixture-only"
+                    };
+                    (!confirm && !cancel).then(|| value.to_owned())
                 })
             })
             .unwrap();
@@ -230,12 +250,15 @@ mod tests {
                 assert_eq!(status.success(), !cancel);
                 owner.next_process();
             }
-            assert_eq!(count.load(Ordering::SeqCst), usize::from(!agent && !stored));
+            let expected = usize::from(!agent && !stored) + usize::from(host == "target");
+            assert_eq!(count.load(Ordering::SeqCst), expected);
             bridge.close_with_timeout(Duration::from_secs(2)).unwrap();
         };
         run("127.0.0.1", true, false, false);
         run("127.0.0.1", false, false, false);
         run("127.0.0.2", false, false, true);
+        run("target", false, false, true);
+        run("target", false, false, false);
         run("127.0.0.1", false, false, false);
 
         let bridge = Askpass::start(|_, _| Some("fixture-only".into())).unwrap();
@@ -332,6 +355,33 @@ mod tests {
     }
 
     #[test]
+    fn jump_and_destination_keep_separate_answers_across_bootstrap_processes() {
+        let auth = BootstrapAuth::default();
+        let relay = "Enter passphrase for key 'relay': ";
+        auth.answer(relay, false, || Some("first".into()));
+        auth.answer(KEY, false, || Some("target".into()));
+        auth.next_process();
+        assert_eq!(
+            auth.answer(relay, false, || panic!()).as_deref(),
+            Some("first")
+        );
+        auth.answer(relay, false, || Some("corrected".into()));
+        assert_eq!(
+            auth.answer(KEY, false, || panic!()).as_deref(),
+            Some("target")
+        );
+        auth.next_process();
+        assert_eq!(
+            auth.answer(relay, false, || panic!()).as_deref(),
+            Some("corrected")
+        );
+        assert_eq!(
+            auth.answer(KEY, false, || panic!()).as_deref(),
+            Some("target")
+        );
+    }
+
+    #[test]
     fn unrelated_prompts_are_isolated_and_cancellation_stops_retries() {
         let auth = BootstrapAuth::default();
         auth.answer(KEY, false, || Some("secret".into()));
@@ -347,7 +397,7 @@ mod tests {
                 Some("new")
             );
         }
-        assert_eq!(auth.answer(KEY, false, || None), None);
+        assert_eq!(auth.answer("Cancel", false, || None), None);
         auth.next_process();
         assert_eq!(auth.answer(KEY, false, || panic!()), None);
         assert_eq!(
