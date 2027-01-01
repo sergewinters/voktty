@@ -128,6 +128,60 @@ mod tests {
 
     const KEY: &str = "Enter passphrase for key 'test': ";
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run scripts/check-ssh-prompts.sh inside isolated Linux namespaces"]
+    fn openssh_encrypted_identity() {
+        use crate::modules::harness::ssh_askpass::Askpass;
+        use std::process::{Command, Stdio};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let desktop = std::env::var_os("VOKTTY_FIXTURE_DESKTOP").unwrap();
+        let run = |host: &str, cancel: bool, agent: bool| {
+            let owner = Arc::new(BootstrapAuth::default());
+            let mode = Interaction::Bootstrap(Arc::downgrade(&owner));
+            let count = Arc::new(AtomicUsize::new(0));
+            let calls = count.clone();
+            let bridge = Askpass::start(move |message, confirm| {
+                mode.answer(&message, confirm, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    (!confirm && !cancel).then(|| "fixture-only".to_owned())
+                })
+            })
+            .unwrap();
+            for _ in 0..2 {
+                let mut ssh = Command::new("ssh");
+                bridge.configure(&mut ssh).unwrap();
+                let status = ssh
+                    .env("SSH_ASKPASS", &desktop)
+                    .args(["-F", "/run/ssh-client", "-T", host, "true"])
+                    .stdin(Stdio::null())
+                    .status()
+                    .unwrap();
+                assert_eq!(status.success(), !cancel);
+                owner.next_process();
+            }
+            assert_eq!(count.load(Ordering::SeqCst), usize::from(!agent));
+            bridge.close_with_timeout(Duration::from_secs(2)).unwrap();
+        };
+        run("127.0.0.1", true, false);
+        run("127.0.0.1", false, false);
+        run("127.0.0.2", false, false);
+        run("127.0.0.1", false, false);
+
+        let bridge = Askpass::start(|_, _| Some("fixture-only".into())).unwrap();
+        let mut add = Command::new("ssh-add");
+        bridge.configure(&mut add).unwrap();
+        assert!(add
+            .env("SSH_ASKPASS", &desktop)
+            .arg("/tmp/fixture/client")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap()
+            .success());
+        run("127.0.0.1", false, true);
+    }
+
     #[test]
     fn saved_answers_are_tried_once_per_process_and_never_approve_host_keys() {
         let auth = BootstrapAuth::default();
