@@ -5,45 +5,42 @@ import { useTranslation } from "@/modules/i18n";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { currentSshPrompts, subscribeSshPrompts } from "../promptQueue";
+import { currentSshPrompts, requestSshPrompt, subscribeSshPrompts } from "../promptQueue";
 
 type SshPrompt = { id: string; message: string; confirm: boolean };
 
 export function SshPromptDialog() {
-  const { t } = useTranslation();
-  const [prompts, setPrompts] = useState<SshPrompt[]>([]);
-  const nativePrompts = useSyncExternalStore(subscribeSshPrompts, currentSshPrompts);
-  const [answer, setAnswer] = useState("");
-  const prompt = prompts[0] ?? nativePrompts[0];
+  const [prompt] = useSyncExternalStore(subscribeSshPrompts, currentSshPrompts);
 
   useEffect(() => {
-    let mounted = true;
+    const controller = new AbortController();
     let unlisten: (() => void) | undefined;
     void listen<SshPrompt>("voktty:ssh-prompt", (event) => {
-      if (mounted) setPrompts((current) => [...current, event.payload]);
+      if (controller.signal.aborted) return;
+      const { id, message, confirm } = event.payload;
+      void requestSshPrompt(message, confirm, controller.signal)
+        .then((answer) => invoke("remote_ssh_prompt_answer", { id, answer }))
+        .catch(() => undefined);
     }).then((cleanup) => {
-      if (mounted) unlisten = cleanup;
+      if (!controller.signal.aborted) unlisten = cleanup;
       else cleanup();
     });
     return () => {
-      mounted = false;
+      controller.abort();
       unlisten?.();
     };
   }, []);
 
-  const respond = (value: string | null) => {
-    if (!prompt) return;
-    if (prompts.length > 0) {
-      void invoke("remote_ssh_prompt_answer", { id: prompt.id, answer: value }).catch(() => undefined);
-      setPrompts((current) => current.slice(1));
-    } else {
-      nativePrompts[0]?.respond(value);
-    }
-    setAnswer("");
-  };
+  return prompt ? <PromptForm key={prompt.id} prompt={prompt} /> : null;
+}
+
+function PromptForm({ prompt }: { prompt: ReturnType<typeof currentSshPrompts>[number] }) {
+  const { t } = useTranslation();
+  const [answer, setAnswer] = useState("");
+  const { respond } = prompt;
 
   return (
-    <Dialog open={Boolean(prompt)} onOpenChange={(open) => { if (!open) respond(null); }}>
+    <Dialog open onOpenChange={(open) => { if (!open) respond(null); }}>
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>{prompt?.confirm ? t("ssh.prompt.hostKeyTitle") : t("ssh.prompt.authTitle")}</DialogTitle>
