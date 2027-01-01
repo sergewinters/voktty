@@ -310,22 +310,16 @@ fn connection_askpass(
 ) -> Result<Askpass, String> {
     let app = app.clone();
     let prompts = Arc::clone(&state.ssh_prompts);
-    let saved_password = connection.and_then(|c| c.password.clone());
-    let saved_passphrase = connection.and_then(|c| c.passphrase.clone());
+    let credentials = connection
+        .map(auth::SavedCredentials::for_connection)
+        .unwrap_or_default();
     let attempts = match &interaction {
         auth::Interaction::Bootstrap(owner) => owner.upgrade().map(|auth| auth.attempts.clone()),
         _ => None,
     }
     .unwrap_or_default();
     Askpass::start(move |message, confirm| {
-        let saved = || {
-            attempts.lock().ok()?.saved(
-                &message,
-                confirm,
-                saved_password.as_deref(),
-                saved_passphrase.as_deref(),
-            )
-        };
+        let saved = || attempts.lock().ok()?.saved(&message, confirm, &credentials);
         if matches!(interaction, auth::Interaction::Background) {
             return saved();
         }

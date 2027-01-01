@@ -3,6 +3,49 @@ use std::time::Duration;
 
 pub(super) const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
 
+// OpenSSH can truncate the path in its askpass message at 100 bytes.
+fn unambiguous_key(path: &str) -> bool {
+    !path.is_empty() && path.len() < 100
+}
+
+#[derive(Default)]
+pub(super) struct SavedCredentials {
+    password: Option<(String, String)>,
+    passphrase: Option<(String, String)>,
+}
+
+impl SavedCredentials {
+    pub(super) fn for_connection(connection: &super::RemoteSshConnection) -> Self {
+        // OpenSSH's password question omits the port and does not identify a jump.
+        let password = connection.password.as_ref().and_then(|value| {
+            if connection
+                .extra_args
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            {
+                return None;
+            }
+            let user = connection.user.as_deref()?.trim();
+            let host = connection.host.trim();
+            if user.is_empty() || host.is_empty() {
+                return None;
+            }
+            Some((format!("{user}@{host}'s password:"), value.clone()))
+        });
+        let passphrase = connection.passphrase.as_ref().and_then(|value| {
+            let path = super::expand_tilde(connection.identity_file.as_deref()?);
+            if !unambiguous_key(&path) {
+                return None;
+            }
+            Some((format!("Enter passphrase for key '{path}':"), value.clone()))
+        });
+        Self {
+            password,
+            passphrase,
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Attempts {
     password: bool,
@@ -15,20 +58,27 @@ impl Attempts {
         &mut self,
         message: &str,
         confirm: bool,
-        password: Option<&str>,
-        passphrase: Option<&str>,
+        credentials: &SavedCredentials,
     ) -> Option<String> {
         if confirm {
             return None;
         }
-        let lower = message.to_ascii_lowercase();
-        let (used, value) = if lower.contains("passphrase") {
-            (&mut self.passphrase, passphrase)
-        } else if lower.contains("password") {
+        let matches = |expected: &str| expected == message.trim_end();
+        let (used, value) = if let Some((_, value)) = credentials
+            .passphrase
+            .as_ref()
+            .filter(|(expected, _)| matches(expected))
+        {
+            (&mut self.passphrase, value)
+        } else if let Some((_, value)) = credentials
+            .password
+            .as_ref()
+            .filter(|(expected, _)| matches(expected))
+        {
             if self.password {
                 self.password_rejected = true;
             }
-            (&mut self.password, password)
+            (&mut self.password, value)
         } else {
             return None;
         };
@@ -36,7 +86,7 @@ impl Attempts {
             return None;
         }
         *used = true;
-        value.filter(|value| !value.is_empty()).map(str::to_owned)
+        (!value.is_empty()).then(|| value.clone())
     }
 }
 
@@ -80,8 +130,11 @@ impl BootstrapAuth {
             return None;
         }
         let key = !confirm
-            && message.starts_with("Enter passphrase for key '")
-            && message.trim_end().ends_with("':");
+            && message
+                .trim_end()
+                .strip_prefix("Enter passphrase for key '")
+                .and_then(|path| path.strip_suffix("':"))
+                .is_some_and(unambiguous_key);
         if key && answers.reusable {
             if let Some((previous, value)) = &answers.key {
                 if previous == message {
@@ -137,13 +190,29 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let desktop = std::env::var_os("VOKTTY_FIXTURE_DESKTOP").unwrap();
-        let run = |host: &str, cancel: bool, agent: bool| {
+        let run = |host: &str, cancel: bool, agent: bool, stored: bool| {
             let owner = Arc::new(BootstrapAuth::default());
+            let attempts = owner.attempts.clone();
+            let credentials =
+                SavedCredentials::for_connection(&super::super::RemoteSshConnection {
+                    host: host.into(),
+                    identity_file: Some("/tmp/fixture/client".into()),
+                    passphrase: stored.then(|| "fixture-only".into()),
+                    ..Default::default()
+                });
             let mode = Interaction::Bootstrap(Arc::downgrade(&owner));
             let count = Arc::new(AtomicUsize::new(0));
             let calls = count.clone();
             let bridge = Askpass::start(move |message, confirm| {
                 mode.answer(&message, confirm, || {
+                    if let Some(value) =
+                        attempts
+                            .lock()
+                            .unwrap()
+                            .saved(&message, confirm, &credentials)
+                    {
+                        return Some(value);
+                    }
                     calls.fetch_add(1, Ordering::SeqCst);
                     (!confirm && !cancel).then(|| "fixture-only".to_owned())
                 })
@@ -161,13 +230,13 @@ mod tests {
                 assert_eq!(status.success(), !cancel);
                 owner.next_process();
             }
-            assert_eq!(count.load(Ordering::SeqCst), usize::from(!agent));
+            assert_eq!(count.load(Ordering::SeqCst), usize::from(!agent && !stored));
             bridge.close_with_timeout(Duration::from_secs(2)).unwrap();
         };
-        run("127.0.0.1", true, false);
-        run("127.0.0.1", false, false);
-        run("127.0.0.2", false, false);
-        run("127.0.0.1", false, false);
+        run("127.0.0.1", true, false, false);
+        run("127.0.0.1", false, false, false);
+        run("127.0.0.2", false, false, true);
+        run("127.0.0.1", false, false, false);
 
         let bridge = Askpass::start(|_, _| Some("fixture-only".into())).unwrap();
         let mut add = Command::new("ssh-add");
@@ -179,27 +248,66 @@ mod tests {
             .status()
             .unwrap()
             .success());
-        run("127.0.0.1", false, true);
+        run("127.0.0.1", false, true, false);
+    }
+
+    #[test]
+    fn ambiguous_routes_and_truncated_key_paths_require_interaction() {
+        let profile = super::super::RemoteSshConnection {
+            host: "target".into(),
+            user: Some("alice".into()),
+            password: Some("pw".into()),
+            extra_args: Some("-J alice@target:2222".into()),
+            identity_file: Some("x".repeat(100)),
+            passphrase: Some("key".into()),
+            ..Default::default()
+        };
+        let credentials = SavedCredentials::for_connection(&profile);
+        assert!(credentials.password.is_none());
+        assert!(credentials.passphrase.is_none());
+        let auth = BootstrapAuth::default();
+        let question = format!("Enter passphrase for key '{}': ", "x".repeat(100));
+        auth.answer(&question, false, || Some("first".into()));
+        auth.next_process();
+        assert_eq!(auth.answer(&question, false, || None), None);
     }
 
     #[test]
     fn saved_answers_are_tried_once_per_process_and_never_approve_host_keys() {
         let auth = BootstrapAuth::default();
+        let credentials = SavedCredentials::for_connection(&super::super::RemoteSshConnection {
+            host: "target".into(),
+            user: Some("alice".into()),
+            identity_file: Some("test".into()),
+            passphrase: Some("key".into()),
+            password: Some("pw".into()),
+            ..Default::default()
+        });
+        const PASSWORD: &str = "alice@target's password: ";
         let saved = |message, confirm| {
             auth.attempts
                 .lock()
                 .unwrap()
-                .saved(message, confirm, Some("pw"), Some("key"))
+                .saved(message, confirm, &credentials)
         };
+        for message in [
+            "alice@relay's password: ",
+            "bob@target's password: ",
+            "Password:",
+            "Enter alice@target's new password: ",
+            "Enter passphrase for key 'other': ",
+        ] {
+            assert_eq!(saved(message, false), None);
+        }
         assert_eq!(saved(KEY, true), None);
         assert_eq!(saved(KEY, false).as_deref(), Some("key"));
         assert_eq!(saved(KEY, false), None);
-        assert_eq!(saved("Password:", false).as_deref(), Some("pw"));
+        assert_eq!(saved(PASSWORD, false).as_deref(), Some("pw"));
         auth.next_process();
-        assert_eq!(saved("Password:", false).as_deref(), Some("pw"));
-        assert_eq!(saved("Password:", false), None);
+        assert_eq!(saved(PASSWORD, false).as_deref(), Some("pw"));
+        assert_eq!(saved(PASSWORD, false), None);
         auth.next_process();
-        assert_eq!(saved("Password:", false), None);
+        assert_eq!(saved(PASSWORD, false), None);
     }
 
     #[test]
