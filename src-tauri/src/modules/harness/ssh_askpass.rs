@@ -92,6 +92,12 @@ impl Askpass {
     pub fn start(
         handler: impl Fn(String, bool) -> Option<String> + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_cancellable(move |message, confirm, _| handler(message, confirm))
+    }
+
+    pub(crate) fn start_cancellable(
+        handler: impl Fn(String, bool, &AtomicBool) -> Option<String> + Send + 'static,
+    ) -> Result<Self, String> {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let address = listener.local_addr().map_err(|e| e.to_string())?;
@@ -123,7 +129,7 @@ impl Askpass {
                                 break;
                             }
                             if let Some(request) = request.filter(|r| r.secret == expected) {
-                                let answer = handler(request.prompt, request.confirm);
+                                let answer = handler(request.prompt, request.confirm, &shutdown);
                                 if shutdown.load(Ordering::Acquire) {
                                     break;
                                 }

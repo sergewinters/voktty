@@ -1,7 +1,25 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub(super) const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub(super) fn wait_for_answer(
+    receiver: &Receiver<Option<String>>,
+    stopped: &AtomicBool,
+) -> Option<String> {
+    let deadline = Instant::now() + PROMPT_TIMEOUT;
+    while !stopped.load(Ordering::Acquire) {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(answer) if !stopped.load(Ordering::Acquire) => return answer,
+            Err(RecvTimeoutError::Timeout) => continue,
+            _ => return None,
+        }
+    }
+    None
+}
 
 // OpenSSH can truncate the path in its askpass message at 100 bytes.
 fn unambiguous_key(path: &str) -> bool {
@@ -196,6 +214,20 @@ mod tests {
 
     const KEY: &str = "Enter passphrase for key 'test': ";
 
+    #[test]
+    fn stopping_one_prompt_discards_its_answer_without_cancelling_another() {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        sender.send(Some("late".into())).unwrap();
+        assert_eq!(wait_for_answer(&receiver, &AtomicBool::new(true)), None);
+
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        sender.send(Some("active".into())).unwrap();
+        assert_eq!(
+            wait_for_answer(&receiver, &AtomicBool::new(false)).as_deref(),
+            Some("active")
+        );
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "run scripts/check-ssh-prompts.sh inside isolated Linux namespaces"]
@@ -205,6 +237,28 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         let desktop = std::env::var_os("VOKTTY_FIXTURE_DESKTOP").unwrap();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        let interrupted = Askpass::start_cancellable(move |_, _, stopped| {
+            entered.send(()).unwrap();
+            wait_for_answer(&receiver, stopped)
+        })
+        .unwrap();
+        let mut ssh = Command::new("ssh");
+        interrupted.configure(&mut ssh).unwrap();
+        let mut child = ssh
+            .env("SSH_ASKPASS", &desktop)
+            .args(["-F", "/run/ssh-client", "-T", "127.0.0.1", "true"])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        interrupted
+            .close_with_timeout(Duration::from_secs(2))
+            .unwrap();
+        assert!(sender.try_send(Some("late".into())).is_err());
+        assert!(!child.wait().unwrap().success());
+
         let run = |host: &str, cancel: bool, agent: bool, stored: bool| {
             let owner = Arc::new(BootstrapAuth::default());
             let attempts = owner.attempts.clone();

@@ -318,7 +318,7 @@ fn connection_askpass(
         _ => None,
     }
     .unwrap_or_default();
-    Askpass::start(move |message, confirm| {
+    Askpass::start_cancellable(move |message, confirm, stopped| {
         let saved = || attempts.lock().ok()?.saved(&message, confirm, &credentials);
         if matches!(interaction, auth::Interaction::Background) {
             return saved();
@@ -339,10 +339,7 @@ fn connection_askpass(
                 },
             );
             let answer = if emitted.is_ok() {
-                receiver
-                    .recv_timeout(auth::PROMPT_TIMEOUT)
-                    .ok()
-                    .flatten()
+                auth::wait_for_answer(&receiver, stopped)
             } else {
                 None
             };
