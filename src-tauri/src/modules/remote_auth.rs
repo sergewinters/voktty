@@ -1,4 +1,44 @@
 use std::sync::{Mutex, Weak};
+use std::time::Duration;
+
+pub(super) const PROMPT_TIMEOUT: Duration = Duration::from_secs(120);
+
+#[derive(Default)]
+pub(super) struct Attempts {
+    password: bool,
+    password_rejected: bool,
+    passphrase: bool,
+}
+
+impl Attempts {
+    pub(super) fn saved(
+        &mut self,
+        message: &str,
+        confirm: bool,
+        password: Option<&str>,
+        passphrase: Option<&str>,
+    ) -> Option<String> {
+        if confirm {
+            return None;
+        }
+        let lower = message.to_ascii_lowercase();
+        let (used, value) = if lower.contains("passphrase") {
+            (&mut self.passphrase, passphrase)
+        } else if lower.contains("password") {
+            if self.password {
+                self.password_rejected = true;
+            }
+            (&mut self.password, password)
+        } else {
+            return None;
+        };
+        if *used {
+            return None;
+        }
+        *used = true;
+        value.filter(|value| !value.is_empty()).map(str::to_owned)
+    }
+}
 
 pub(super) enum Interaction {
     Background,
@@ -7,7 +47,10 @@ pub(super) enum Interaction {
 }
 
 #[derive(Default)]
-pub(super) struct BootstrapAuth(Mutex<Answers>);
+pub(super) struct BootstrapAuth {
+    answers: Mutex<Answers>,
+    pub(super) attempts: std::sync::Arc<Mutex<Attempts>>,
+}
 
 #[derive(Default)]
 struct Answers {
@@ -18,7 +61,10 @@ struct Answers {
 
 impl BootstrapAuth {
     pub(super) fn next_process(&self) {
-        if let Ok(mut answers) = self.0.lock() {
+        if let Ok(mut attempts) = self.attempts.lock() {
+            attempts.password = attempts.password_rejected;
+        }
+        if let Ok(mut answers) = self.answers.lock() {
             answers.reusable = true;
         }
     }
@@ -29,7 +75,7 @@ impl BootstrapAuth {
         confirm: bool,
         prompt: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
-        let mut answers = self.0.lock().ok()?;
+        let mut answers = self.answers.lock().ok()?;
         if answers.cancelled {
             return None;
         }
@@ -47,7 +93,7 @@ impl BootstrapAuth {
         }
         drop(answers);
         let value = prompt();
-        let mut answers = self.0.lock().ok()?;
+        let mut answers = self.answers.lock().ok()?;
         if let Some(value) = &value {
             if key && !value.is_empty() {
                 answers.key = Some((message.to_owned(), value.clone()));
@@ -81,6 +127,26 @@ mod tests {
     use std::sync::Arc;
 
     const KEY: &str = "Enter passphrase for key 'test': ";
+
+    #[test]
+    fn saved_answers_are_tried_once_per_process_and_never_approve_host_keys() {
+        let auth = BootstrapAuth::default();
+        let saved = |message, confirm| {
+            auth.attempts
+                .lock()
+                .unwrap()
+                .saved(message, confirm, Some("pw"), Some("key"))
+        };
+        assert_eq!(saved(KEY, true), None);
+        assert_eq!(saved(KEY, false).as_deref(), Some("key"));
+        assert_eq!(saved(KEY, false), None);
+        assert_eq!(saved("Password:", false).as_deref(), Some("pw"));
+        auth.next_process();
+        assert_eq!(saved("Password:", false).as_deref(), Some("pw"));
+        assert_eq!(saved("Password:", false), None);
+        auth.next_process();
+        assert_eq!(saved("Password:", false), None);
+    }
 
     #[test]
     fn retries_prompt_again_but_following_processes_reuse_the_last_answer() {

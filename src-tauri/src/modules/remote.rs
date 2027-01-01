@@ -312,24 +312,27 @@ fn connection_askpass(
     let prompts = Arc::clone(&state.ssh_prompts);
     let saved_password = connection.and_then(|c| c.password.clone());
     let saved_passphrase = connection.and_then(|c| c.passphrase.clone());
+    let attempts = match &interaction {
+        auth::Interaction::Bootstrap(owner) => owner.upgrade().map(|auth| auth.attempts.clone()),
+        _ => None,
+    }
+    .unwrap_or_default();
     Askpass::start(move |message, confirm| {
-        if !confirm {
-            let lower = message.to_ascii_lowercase();
-            if lower.contains("passphrase") {
-                if let Some(passphrase) = &saved_passphrase {
-                    if !passphrase.is_empty() {
-                        return Some(passphrase.clone());
-                    }
-                }
-            } else if lower.contains("password") {
-                if let Some(password) = &saved_password {
-                    if !password.is_empty() {
-                        return Some(password.clone());
-                    }
-                }
-            }
+        let saved = || {
+            attempts.lock().ok()?.saved(
+                &message,
+                confirm,
+                saved_password.as_deref(),
+                saved_passphrase.as_deref(),
+            )
+        };
+        if matches!(interaction, auth::Interaction::Background) {
+            return saved();
         }
         interaction.answer(&message, confirm, || {
+            if let Some(value) = saved() {
+                return Some(value);
+            }
             let id = uuid::Uuid::new_v4().to_string();
             let (sender, receiver) = mpsc::sync_channel(1);
             prompts.lock().ok()?.insert(id.clone(), sender);
@@ -343,7 +346,7 @@ fn connection_askpass(
             );
             let answer = if emitted.is_ok() {
                 receiver
-                    .recv_timeout(Duration::from_secs(120))
+                    .recv_timeout(auth::PROMPT_TIMEOUT)
                     .ok()
                     .flatten()
             } else {
@@ -351,6 +354,9 @@ fn connection_askpass(
             };
             if let Ok(mut pending) = prompts.lock() {
                 pending.remove(&id);
+            }
+            if emitted.is_ok() {
+                let _ = app.emit("voktty:ssh-prompt-closed", id);
             }
             answer
         })
@@ -692,7 +698,10 @@ impl RemoteSession {
             }
             return Err(error);
         }
-        let timeout = request.response_timeout();
+        let mut timeout = request.response_timeout();
+        if request.method == METHOD_HANDSHAKE {
+            timeout += auth::PROMPT_TIMEOUT;
+        }
         let response = receiver.recv_timeout(timeout);
         if response.is_err() {
             if let Ok(mut pending) = self.routing.pending.lock() {
@@ -2877,7 +2886,7 @@ fn probe_remote_helper(
         connection,
         &probe_command(),
         askpass,
-        Duration::from_secs(150),
+        auth::PROMPT_TIMEOUT + Duration::from_secs(30),
         permit,
     )?)
 }
@@ -3017,7 +3026,7 @@ fn install_helper(
     let output = command_output_with_stdin_timeout_owned(
         &mut command,
         encoded.as_bytes(),
-        Duration::from_secs(45),
+        auth::PROMPT_TIMEOUT + Duration::from_secs(45),
         permit,
     )
     .map_err(|error| format!("could not upload remote helper: {error}"))?;
@@ -3089,7 +3098,7 @@ fn install_remote_shell_integration(
     let output = command_output_with_stdin_timeout_owned(
         &mut command,
         payload.as_bytes(),
-        Duration::from_secs(20),
+        auth::PROMPT_TIMEOUT + Duration::from_secs(20),
         permit,
     )
     .map_err(|error| format!("could not upload remote shell integration: {error}"))?;
