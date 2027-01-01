@@ -31,7 +31,12 @@ export function workspaceKey(env: RemoteWorkspaceEnv): string {
 }
 
 const RETRY_DELAY_MS = 15_000;
-const states = new Map<string, { attempt: Promise<NativeHandleState>; retryAt: number; remoteSessionId?: number }>();
+const states = new Map<string, {
+  attempt: Promise<NativeHandleState>;
+  controller: AbortController;
+  retryAt: number;
+  remoteSessionId?: number;
+}>();
 
 /**
  * Resolve the workspace's native handle, opening one at most once per
@@ -45,26 +50,32 @@ export function ensureNativeHandle(
   const existing = states.get(key);
   if (existing && Date.now() < existing.retryAt) return existing.attempt;
 
-  const attempt = openHandle(env).catch(
+  const controller = new AbortController();
+  const attempt = openHandle(env, controller.signal).catch(
     (error): NativeHandleState => ({
       kind: "unavailable",
       error: toSshNativeError(error),
     }),
   );
-  const entry = { attempt, retryAt: Number.POSITIVE_INFINITY, remoteSessionId: env.sessionId };
+  const entry = { attempt, controller, retryAt: Number.POSITIVE_INFINITY, remoteSessionId: env.sessionId };
   states.set(key, entry);
   void attempt.then((result) => {
     if (states.get(key) === entry && result.kind === "unavailable") {
-      // Directory refreshes must not reopen an interactive key prompt.
-      if (result.error.code === "auth_failed" && (env.connection.identityFile || env.connection.authType === "key")) return;
+      // Directory refreshes must not reopen a declined authentication prompt.
+      if (result.error.code === "auth_failed" || result.error.code === "cancelled" || hostKeyPrompt(result.error)) return;
       entry.retryAt = Date.now() + RETRY_DELAY_MS;
     }
   });
   return attempt;
 }
 
-async function openHandle(env: RemoteWorkspaceEnv): Promise<NativeHandleState> {
+async function openHandle(env: RemoteWorkspaceEnv, signal: AbortSignal): Promise<NativeHandleState> {
   const connection = env.connection.credentialId ? await resolveSshCredentials(env.connection) : env.connection;
+  signal.throwIfAborted();
+  const ask = async (message: string, confirm: boolean) => {
+    const answer = await requestSshPrompt(message, confirm, signal);
+    return signal.aborted ? null : answer;
+  };
   const target = toTarget(connection);
   let credentials: SshCredential[] = defaultCredentials(connection);
   let approval: HostKeyApproval = { kind: "none" };
@@ -78,7 +89,7 @@ async function openHandle(env: RemoteWorkspaceEnv): Promise<NativeHandleState> {
       const prompt = hostKeyPrompt(error);
       if (!prompt || error.code === "host_key_revoked" || prompt.host !== target.host || prompt.port !== (target.port ?? 22)) throw failure;
       const message = `${prompt.changed ? t("ssh.prompt.hostKeyChanged") : t("ssh.prompt.hostKeyUnknown")}\n${prompt.host}:${prompt.port}\n${prompt.keyType} ${prompt.fingerprint}\n\n${t("ssh.prompt.trustKey")}`;
-      if (await requestSshPrompt(message, true) !== "yes") throw failure;
+      if (await ask(message, true) !== "yes") throw failure;
       approval = { kind: "approve", keyBase64: prompt.keyBase64, remember: true };
       try {
         session = await sshNativeConnect(target, credentials, approval);
@@ -89,7 +100,7 @@ async function openHandle(env: RemoteWorkspaceEnv): Promise<NativeHandleState> {
     }
     if (!session) {
       if (connection.identityFile) {
-        const passphrase = await requestSshPrompt(t("ssh.prompt.passphraseFor", { path: connection.identityFile }), false);
+        const passphrase = await ask(t("ssh.prompt.passphraseFor", { path: connection.identityFile }), false);
         if (passphrase === null) throw authenticationFailure;
         credentials = credentials.map((credential) => credential.kind === "privateKey"
           ? { ...credential, passphrase }
@@ -103,13 +114,14 @@ async function openHandle(env: RemoteWorkspaceEnv): Promise<NativeHandleState> {
       }
       if (!session) {
         if (connection.authType === "key") throw authenticationFailure;
-        const password = await requestSshPrompt(t("ssh.prompt.passwordFor", { target: connection.user ? `${connection.user}@${connection.host}` : connection.host }), false);
+        const password = await ask(t("ssh.prompt.passwordFor", { target: connection.user ? `${connection.user}@${connection.host}` : connection.host }), false);
         if (password === null) throw authenticationFailure;
         session = await sshNativeConnect(target, [{ kind: "password", secret: password }], approval);
       }
     }
   }
   try {
+    signal.throwIfAborted();
     const opened = await sftpOpen(session.id, env.root);
     return {
       kind: "ready",
@@ -139,6 +151,7 @@ export async function releaseNativeHandle(env: RemoteWorkspaceEnv): Promise<void
   const pending = states.get(key);
   if (!pending) return;
   states.delete(key);
+  pending.controller.abort();
 
   const state = await pending.attempt;
   if (state.kind !== "ready") return;
@@ -151,6 +164,7 @@ export async function releaseNativeHandlesForRemoteSession(sessionId: number): P
   await Promise.all(entries.map(async ([key, entry]) => {
     if (states.get(key) !== entry) return;
     states.delete(key);
+    entry.controller.abort();
     const state = await entry.attempt;
     if (state.kind !== "ready") return;
     await sftpClose(state.handle).catch(() => undefined);
@@ -164,5 +178,6 @@ export function nativeHandleKeys(): string[] {
 }
 
 export function resetNativeHandles(): void {
+  for (const entry of states.values()) entry.controller.abort();
   states.clear();
 }

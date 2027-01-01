@@ -29,6 +29,7 @@ const {
   nativeHandleFor,
   nativeHandleKeys,
   releaseNativeHandle,
+  releaseNativeHandlesForRemoteSession,
   resetNativeHandles,
   workspaceKey,
 } = await import("./handles");
@@ -103,14 +104,35 @@ describe("ensureNativeHandle", () => {
     expect(open).toHaveBeenCalledTimes(1);
   });
 
-  it("backs off failed attempts, then retries", async () => {
+  it("cancels the pending password prompt when the remote session closes", async () => {
+    const queue = await vi.importActual<typeof import("@/modules/ssh/promptQueue")>("@/modules/ssh/promptQueue");
+    requestPrompt.mockImplementation(queue.requestSshPrompt);
+    connect.mockRejectedValue({ code: "auth_failed", message: "no key" });
+    const attempt = ensureNativeHandle(env({ sessionId: 7 }));
+    await vi.waitFor(() => expect(queue.currentSshPrompts()).toHaveLength(1));
+    await releaseNativeHandlesForRemoteSession(7);
+    expect(queue.currentSshPrompts()).toHaveLength(0);
+    expect((await attempt).kind).toBe("unavailable");
+    expect(connect).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a cancelled password prompt closed on refresh", async () => {
     vi.useFakeTimers();
     connect.mockRejectedValue({ code: "auth_failed", message: "no key" });
+    await ensureNativeHandle(env());
+    await vi.advanceTimersByTimeAsync(30_000);
+    await ensureNativeHandle(env());
+    expect(requestPrompt).toHaveBeenCalledOnce();
+  });
+
+  it("backs off network failures, then retries", async () => {
+    vi.useFakeTimers();
+    connect.mockRejectedValue({ code: "unreachable", message: "offline" });
 
     const state = await ensureNativeHandle(env());
     expect(state).toEqual({
       kind: "unavailable",
-      error: { code: "auth_failed", message: "no key" },
+      error: { code: "unreachable", message: "offline" },
     });
 
     await ensureNativeHandle(env());
@@ -225,7 +247,7 @@ describe("ensureNativeHandle", () => {
     } });
     await ensureNativeHandle(env());
     expect(requestPrompt).toHaveBeenCalledWith(
-      "ADVERTENCIA: La clave del servidor SSH ha cambiado\nexample.com:2222\nssh-ed25519 SHA256:test\n\n¿Confiar en esta clave?", true,
+      "ADVERTENCIA: La clave del servidor SSH ha cambiado\nexample.com:2222\nssh-ed25519 SHA256:test\n\n¿Confiar en esta clave?", true, expect.any(AbortSignal),
     );
     expect(connect).toHaveBeenCalledTimes(1);
   });
