@@ -202,14 +202,17 @@ pub(in crate::modules::control) fn route(
     }
 }
 #[cfg(test)]
+#[path = "reservation_admission.rs"]
+mod reservation_admission;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use std::fs;
     use voktty_memory_local::coordination::AutoClaimsGuard;
 
-    #[test]
-    fn only_the_reviewed_registration_can_publish_after_contention() {
+    pub(super) fn workspace() -> (tempfile::TempDir, WorkspaceRegistry, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
         let registry = WorkspaceRegistry::default();
         let root = registry.authorize(dir.path()).unwrap();
@@ -229,6 +232,24 @@ mod tests {
             serde_json::from_slice(&fs::read(&config_path).unwrap()).unwrap();
         config["policies"]["resources"] = json!([{"name":"build","slots":1}]);
         fs::write(config_path, config.to_string()).unwrap();
+        (dir, registry, root)
+    }
+
+    pub(super) fn request(project: &str, owner: &str, review: Option<String>) -> AssignmentRequest {
+        AssignmentRequest {
+            project: project.into(),
+            review,
+            input: json!({
+                "role":"dev","limits":"src","deliverables":"patch","budget":"1h","verification":"unit",
+                "reservation":{"agent":"dev","task":"T-42","owner":owner,"paths":["src"],
+                    "resources":["build"],"updatedAt":"2026-11-01T13:20:00Z"}
+            }).to_string(),
+        }
+    }
+
+    #[test]
+    fn only_the_reviewed_registration_can_publish_after_contention() {
+        let (_dir, registry, root) = workspace();
         let project = root.to_str().unwrap();
         let state = ControlState::default();
         let register = || {
@@ -245,17 +266,7 @@ mod tests {
             agent_token: Some("a".repeat(32)),
             pane_id: None,
         };
-        let request = |owner: &str, review| {
-            AssignmentRequest {
-                project: project.into(),
-                review,
-                input: json!({
-                    "role":"dev","limits":"src","deliverables":"patch","budget":"1h","verification":"unit",
-                    "reservation":{"agent":"dev","task":"T-42","owner":owner,"paths":["src"],
-                        "resources":["build"],"updatedAt":"2026-11-01T13:20:00Z"}
-                }).to_string(),
-            }
-        };
+        let request = |owner: &str, review| request(project, owner, review);
         let run = |review| execute(&state, &registry, &caller, request("session", review));
         assert!(execute(
             &state,
@@ -389,6 +400,11 @@ mod tests {
         assert!(!send(caller, ReservationAction::Accept(id.clone())).ok);
         assert!(accept(id.clone()).ok);
         assert!(!accept(id).ok);
+        let eligible = |worker| {
+            reservation_admission::decide(state, registry, worker, project, "T-42", || ()).is_some()
+        };
+        assert!(!eligible(caller));
+        assert!(eligible(&next));
         let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(record["agent"], "dev-2");
         assert_eq!(record["owner"], "next");
