@@ -72,7 +72,12 @@ export type LeafSessionInfo = {
 };
 
 export type SlotAdapter = {
-  captureAttachment?(leafId: number): { env: WorkspaceEnv; current: () => boolean } | null;
+  captureAttachment?(leafId: number): {
+    env: WorkspaceEnv;
+    current: () => boolean;
+    sessionCurrent: () => boolean;
+    suspend: () => void;
+  } | null;
   resolveLeaf(leafId: number): LeafBridge | null;
   evictLeaf(leafId: number): void;
   isLeafFocused(leafId: number): boolean;
@@ -867,9 +872,10 @@ function createSlot(): Slot {
         const source = input.startsWith("ssh") ? captureLeafAttachment(leafId) : null;
         if (source?.env.kind === "local") {
           const offer = manualSshOffer(input, () =>
-            slot.currentLeafId === leafId && source.current(),
+            slot.currentLeafId === leafId && source.sessionCurrent(),
           );
           if (offer) {
+            source.suspend();
             toast(t("ssh.newConnection"), {
               id: `manual-ssh-${leafId}`,
               description: offer.name,

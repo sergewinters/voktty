@@ -56,6 +56,11 @@ import {
   type PtySession,
 } from "./pty-bridge";
 import { useTerminalProgressStore } from "./terminalProgressStore";
+import {
+  captureAttachmentPermission,
+  checkManualSshReturn,
+  suspendManualSshAttachments,
+} from "@/modules/terminal/lib/manualSsh";
 import "../block/block.css";
 import {
   ensureAgentActivityListener,
@@ -805,6 +810,7 @@ function onLeafCommandState(
   const s = sessions.get(leafId);
   if (!s) return;
   s.sawPromptMarker = true;
+  if (!running && s.pty) void checkManualSshReturn(s.pty);
   if (running) {
     s.lastFailedExit = null;
     notifyLeafFailure(leafId, null);
@@ -890,9 +896,15 @@ configureRendererPool({
     const env = session.workspaceEnv;
     const sessionId = session.pty.remoteSessionId;
     if ((env.kind === "ssh") !== (sessionId !== undefined)) return null;
+    const pty = session.pty;
+    const allowed = captureAttachmentPermission(pty);
+    if (!allowed) return null;
+    const sessionCurrent = () => target.isAvailable() && session.visibleNow && session.workspaceEnv === env;
     return {
       env: env.kind === "ssh" ? { ...env, sessionId } : env,
-      current: () => target.isAvailable() && session.visibleNow && session.workspaceEnv === env,
+      sessionCurrent,
+      current: () => allowed() && sessionCurrent(),
+      suspend: () => suspendManualSshAttachments(pty),
     };
   },
   resolveLeaf(leafId) {

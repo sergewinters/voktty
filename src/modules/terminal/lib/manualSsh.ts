@@ -1,4 +1,32 @@
 import type { SshConnection } from "@/modules/ssh/types";
+import type { PtySession } from "@/modules/terminal/lib/pty-bridge";
+
+type Terminal = Pick<PtySession, "inspectActivity">;
+const guards = new WeakMap<Terminal, { blocked: boolean; checking: boolean }>();
+
+export function suspendManualSshAttachments(pty: Terminal) {
+  guards.set(pty, { blocked: true, checking: false });
+}
+
+export function captureAttachmentPermission(pty: Terminal) {
+  const guard = guards.get(pty);
+  if (guard?.blocked) return null;
+  return () => guards.get(pty) === guard;
+}
+
+// Remote output can emit prompt markers while ssh still owns the terminal.
+export async function checkManualSshReturn(pty: Terminal) {
+  const guard = guards.get(pty);
+  if (!guard?.blocked || guard.checking || !pty.inspectActivity) return;
+  guard.checking = true;
+  try {
+    if ((await pty.inspectActivity("job")) === false) guard.blocked = false;
+  } catch {
+    // Retry on a subsequent prompt.
+  } finally {
+    guard.checking = false;
+  }
+}
 
 // Terminal text is a hint for an explicit action, never a connection grant.
 export function manualSshTarget(input: string) {

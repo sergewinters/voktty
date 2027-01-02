@@ -1,8 +1,43 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { manualSshOffer, manualSshTarget } from "@/modules/terminal/lib/manualSsh";
+import {
+  captureAttachmentPermission,
+  checkManualSshReturn,
+  manualSshOffer,
+  manualSshTarget,
+  suspendManualSshAttachments,
+} from "@/modules/terminal/lib/manualSsh";
 import { extractCurrentPromptInput } from "@/modules/terminal/lib/terminalSuggestStore";
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("blocks local paths across remote prompts and invalidates outstanding pastes", async () => {
+  const inspectActivity = vi.fn().mockRejectedValueOnce(new Error()).mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(false);
+  const pty = { inspectActivity };
+  const before = captureAttachmentPermission(pty);
+  suspendManualSshAttachments(pty);
+  expect(before?.()).toBe(false);
+  expect(captureAttachmentPermission({})?.()).toBe(true);
+  for (let i = 0; i < 2; i++) {
+    await checkManualSshReturn(pty);
+    expect(captureAttachmentPermission(pty)).toBeNull();
+  }
+  await checkManualSshReturn(pty);
+  expect(inspectActivity).toHaveBeenCalledWith("job");
+  expect(captureAttachmentPermission(pty)?.()).toBe(true);
+  expect(before?.()).toBe(false);
+});
+
+it("ignores stale activity results and coalesces simultaneous prompt markers", async () => {
+  const pty = { inspectActivity: vi.fn().mockResolvedValue(false) };
+  suspendManualSshAttachments(pty);
+  const first = checkManualSshReturn(pty);
+  void checkManualSshReturn(pty);
+  suspendManualSshAttachments(pty);
+  await first;
+  expect(pty.inspectActivity).toHaveBeenCalledTimes(1);
+  expect(captureAttachmentPermission(pty)).toBeNull();
+});
 
 it("offers an independent managed terminal only on explicit selection", () => {
   const dispatchEvent = vi.fn();
