@@ -2,10 +2,14 @@ import type { SshConnection } from "@/modules/ssh/types";
 import type { PtySession } from "@/modules/terminal/lib/pty-bridge";
 
 type Terminal = Pick<PtySession, "inspectActivity">;
-const guards = new WeakMap<Terminal, { blocked: boolean; checking: boolean }>();
+const guards = new WeakMap<Terminal, {
+  blocked: boolean;
+  checking: boolean;
+  pendingPrompt: boolean;
+}>();
 
 export function suspendManualSshAttachments(pty: Terminal) {
-  guards.set(pty, { blocked: true, checking: false });
+  guards.set(pty, { blocked: true, checking: false, pendingPrompt: false });
 }
 
 export function captureAttachmentPermission(pty: Terminal) {
@@ -17,12 +21,21 @@ export function captureAttachmentPermission(pty: Terminal) {
 // Remote output can emit prompt markers while ssh still owns the terminal.
 export async function checkManualSshReturn(pty: Terminal) {
   const guard = guards.get(pty);
-  if (!guard?.blocked || guard.checking || !pty.inspectActivity) return;
+  if (!guard?.blocked || !pty.inspectActivity) return;
+  if (guard.checking) {
+    guard.pendingPrompt = true;
+    return;
+  }
   guard.checking = true;
   try {
-    if ((await pty.inspectActivity("job")) === false) guard.blocked = false;
-  } catch {
-    // Retry on a subsequent prompt.
+    do {
+      guard.pendingPrompt = false;
+      try {
+        if ((await pty.inspectActivity("job")) === false) guard.blocked = false;
+      } catch {
+        // Keep paths blocked until a prompt can confirm the shell is idle.
+      }
+    } while (guard.blocked && guard.pendingPrompt && guards.get(pty) === guard);
   } finally {
     guard.checking = false;
   }

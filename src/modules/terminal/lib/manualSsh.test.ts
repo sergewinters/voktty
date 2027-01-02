@@ -28,6 +28,19 @@ it("blocks local paths across remote prompts and invalidates outstanding pastes"
   expect(before?.()).toBe(false);
 });
 
+it("rechecks once when the local prompt arrives during a busy probe", async () => {
+  const inspectActivity = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+  const pty = { inspectActivity };
+  suspendManualSshAttachments(pty);
+  const first = checkManualSshReturn(pty);
+  for (let i = 0; i < 10; i++) void checkManualSshReturn(pty);
+  expect(inspectActivity).toHaveBeenCalledTimes(1);
+  expect(captureAttachmentPermission(pty)).toBeNull();
+  await first;
+  expect(inspectActivity).toHaveBeenCalledTimes(2);
+  expect(captureAttachmentPermission(pty)?.()).toBe(true);
+});
+
 it("ignores stale activity results and coalesces simultaneous prompt markers", async () => {
   const pty = { inspectActivity: vi.fn().mockResolvedValue(false) };
   suspendManualSshAttachments(pty);
