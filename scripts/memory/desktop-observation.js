@@ -11,7 +11,10 @@ import { beginTeamCompaction } from "@/modules/teams/lib/runtimeObservation";
 import { createNativeMemoryPresentation } from "@/modules/workspace-kit/lib/nativeMemory";
 import { TeamMemoryHistory } from "@/modules/workspace-kit/components/MemoryHistory";
 import { createRemoteMemoryTransport } from "@/modules/workspace-kit/lib/remoteMemoryTransport";
-import { remoteSessions } from "@/modules/remote/sessionManager";
+import { closeRemoteSessionById, openHeldRemoteSession, remoteSessions } from "@/modules/remote/sessionManager";
+import { connectWithSessionPicker } from "@/modules/ssh/managedConnection";
+import { SshPromptDialog } from "@/modules/ssh/components/SshPromptDialog";
+import { SshSessionPickerModal } from "@/modules/ssh/components/SshSessionPickerModal";
 import { ProjectMemoryButton } from "@/modules/workspace-kit/components/ProjectMemoryButton";
 import { t } from "@/modules/i18n";
 import { remotePath } from "@/modules/connections/model/remoteProjects";
@@ -251,7 +254,106 @@ async function checkAttachmentPty(environment, pasted) {
 }
 
 let stage = "registration";
+async function chooseDirectShell(connection, probe, refresh) {
+  const panel = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(panel);
+  const updated = Promise.withResolvers();
+  let selection;
+  try {
+    flushSync(() => root.render(createElement(SshSessionPickerModal, {
+      open: true, connection, probe,
+      refresh: () => {
+        updated.resolve(refresh());
+        return updated.promise;
+      },
+      onOpenChange() {},
+      onSelect: (action) => { selection = { action }; },
+    })));
+    const buttons = () => [...document.querySelectorAll('[role="dialog"] button')];
+    const reload = await waitForPanel("muxrefresh", () =>
+      buttons().find((button) => button.title === t("ssh.sessionPicker.refresh")));
+    reload.click();
+    await updated.promise;
+    const direct = buttons().find((button) =>
+      button.textContent.trim() === t("ssh.sessionPicker.directShell"));
+    direct.click();
+    if (selection?.action !== "none") throw new Error("Missing direct shell selection");
+    return selection;
+  } finally {
+    root.unmount();
+    panel.remove();
+  }
+}
+
+async function checkEncryptedManager(path) {
+  const profile = {
+    id: "encrypted", name: "Encrypted fixture", host: "127.0.0.2",
+    user: "memoryfixture", authType: "key", identityFile: "/tmp/fixture/managed key",
+    initialDirectory: path, multiplexerMode: "ask",
+  };
+  const panel = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(panel);
+  flushSync(() => root.render(createElement(SshPromptDialog)));
+  try {
+    for (const answers of [[null], ["incorrect", "fixture only"], ["fixture only"]]) {
+      stage = "encrypted";
+      let held;
+      let settled = false;
+      let failure;
+      const opening = connectWithSessionPicker(
+        profile, false, () => true,
+        (probe, refresh) => chooseDirectShell(profile, probe, refresh),
+        async (selected) => {
+          held = await openHeldRemoteSession("workspace", selected.id, selected, path);
+          const decoder = new TextDecoder();
+          let output = "";
+          const pty = await openPty(100, 24, {
+            onData(bytes) {
+              output = (output + decoder.decode(bytes, { stream: true })).slice(-4096);
+            },
+          }, path, false, undefined, undefined, {
+            kind: "ssh", connection: selected, root: path, sessionId: held.session_id,
+          });
+          try {
+            await pty.write("printf 'MANAGED_%s\\n' READY\r");
+            await waitForPanel("managedpty", () => output.includes("MANAGED_READY"));
+          } finally {
+            await pty.close();
+          }
+        },
+      ).catch((error) => { failure = error; }).finally(() => { settled = true; });
+      const input = () => document.querySelector('[role="dialog"] input[type="password"]');
+      try {
+        for (const answer of answers) {
+          const field = await waitForPanel("keyprompt", () => input() || settled);
+          if (settled || field.value || !field.closest('[role="dialog"]').textContent.includes(profile.identityFile))
+            throw new Error("Unexpected SSH prompt");
+          if (answer === null) {
+            field.form.querySelector('button[type="button"]').click();
+          } else {
+            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, answer);
+            flushSync(() => field.dispatchEvent(new Event("input", { bubbles: true })));
+            field.form.querySelector('button[type="submit"]').click();
+          }
+          await waitForPanel("keydismiss", () => !field.isConnected);
+        }
+        await waitForPanel("keycount", () => settled || input(), 15000);
+        if (!settled || input()) throw new Error("Repeated SSH prompt");
+        await opening;
+        if (answers[0] === null ? !failure || held : failure || !held)
+          throw new Error("Unexpected encrypted connection result");
+      } finally {
+        if (held) await closeRemoteSessionById("workspace", held.session_id);
+      }
+    }
+  } finally {
+    root.unmount();
+    panel.remove();
+  }
+}
+
 async function checkRemote(path) {
+  await checkEncryptedManager(path);
   stage = "selection";
   const connection = {
     id: "fixture",

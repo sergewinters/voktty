@@ -20,16 +20,21 @@ awk -F: '$3 != 65534' /etc/passwd >> /run/passwd
 mount --bind /run/passwd /etc/passwd
 ssh-keygen -q -t ed25519 -N '' -f /run/host
 runuser -u memoryfixture -- ssh-keygen -q -t ed25519 -N '' -f /tmp/fixture/client
-printf '127.0.0.1 %s\n' "$(cat /run/host.pub)" > /run/known_hosts
+printf '%s\n' '#!/bin/sh' 'echo "fixture only"' > /run/fixture-pass
+chmod 755 /run/fixture-pass
+runuser -u memoryfixture -- env SSH_ASKPASS_REQUIRE=force SSH_ASKPASS=/run/fixture-pass DISPLAY=:0 \
+  ssh-keygen -q -t ed25519 -f "/tmp/fixture/managed key" </dev/null
+printf '127.0.0.1,127.0.0.2 %s\n' "$(cat /run/host.pub)" > /run/known_hosts
 cat > /run/client.conf <<'EOF'
 User memoryfixture
-IdentityFile /tmp/fixture/client
 IdentitiesOnly yes
 StrictHostKeyChecking yes
 UserKnownHostsFile /run/known_hosts
 GlobalKnownHostsFile /dev/null
 BatchMode yes
 ConnectTimeout 3
+Host 127.0.0.1
+    IdentityFile /tmp/fixture/client
 EOF
 cat > /run/helper-response.py <<'PY'
 import json
@@ -77,6 +82,7 @@ with subprocess.Popen(["/bin/sh", "-c", command], stdout=subprocess.PIPE) as hel
 PY
 cat > /run/server.conf <<'EOF'
 ListenAddress 127.0.0.1
+ListenAddress 127.0.0.2
 HostKey /run/host
 AllowUsers memoryfixture
 AuthenticationMethods publickey
@@ -84,6 +90,8 @@ AuthorizedKeysFile /tmp/fixture/client.pub
 DisableForwarding yes
 PermitTTY no
 ForceCommand /usr/bin/python3 -I /run/helper-response.py
+Match LocalAddress 127.0.0.2
+    AuthorizedKeysFile "/tmp/fixture/managed key.pub"
 EOF
 /usr/sbin/sshd -f /run/server.conf -e
 runuser -u memoryfixture -- env -i PATH=/usr/bin:/bin HOME=/tmp/fixture \
