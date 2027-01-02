@@ -1,0 +1,53 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { manualSshOffer, manualSshTarget } from "@/modules/terminal/lib/manualSsh";
+import { extractCurrentPromptInput } from "@/modules/terminal/lib/terminalSuggestStore";
+
+afterEach(() => vi.unstubAllGlobals());
+
+it("offers an independent managed terminal only on explicit selection", () => {
+  const dispatchEvent = vi.fn();
+  vi.stubGlobal("window", { dispatchEvent });
+  const input = extractCurrentPromptInput("PS C:\\Users\\Test> ssh root@192.0.2.1");
+  const offer = manualSshOffer(input, () => true);
+  expect(offer?.name).toBe("root@192.0.2.1");
+  expect(dispatchEvent).not.toHaveBeenCalled();
+  offer?.open();
+  offer?.open();
+  expect(dispatchEvent).toHaveBeenCalledTimes(1);
+  const [event] = dispatchEvent.mock.calls[0];
+  expect(event.type).toBe("voktty:connect-ssh");
+  expect(event.detail).toEqual({
+    connection: {
+      id: expect.any(String),
+      name: "root@192.0.2.1",
+      host: "192.0.2.1",
+      user: "root",
+      multiplexerMode: "none",
+    },
+    openTab: true,
+  });
+});
+
+it("ignores an offer from a replaced terminal", () => {
+  const dispatchEvent = vi.fn();
+  vi.stubGlobal("window", { dispatchEvent });
+  const offer = manualSshOffer("ssh.exe alice@192.0.2.1", () => false);
+  expect(offer).not.toBeNull();
+  offer?.open();
+  expect(dispatchEvent).not.toHaveBeenCalled();
+});
+
+it.each([
+  "ssh root@192.0.2.1 uptime",
+  "ssh -J relay root@192.0.2.1",
+  "ssh -p 2222 root@192.0.2.1",
+  "ssh root@192.0.2.1;exit",
+  "ssh root@192.0.2.1\nexit",
+  "ssh root@192.0.2.999",
+  "ssh root@192.00.2.1",
+  "ssh -oProxyCommand@192.0.2.1",
+  "ssh user:password@192.0.2.1",
+  "ssh alias",
+])("leaves unsupported commands alone (%s)", (input) => {
+  expect(manualSshTarget(input)).toBeNull();
+});

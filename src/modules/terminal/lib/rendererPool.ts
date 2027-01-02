@@ -56,6 +56,7 @@ import { historyRecord } from "../block/lib/history";
 import { SHORTCUTS, matchBinding } from "@/modules/shortcuts";
 import type { WorkspaceEnv } from "@/modules/workspace";
 import { IS_ANDROID, IS_WINDOWS } from "@/lib/platform";
+import { manualSshOffer } from "@/modules/terminal/lib/manualSsh";
 
 const PTY_RESIZE_DEBOUNCE_MS = 256;
 const SNAPSHOT_SCROLLBACK_CAP = 5_000;
@@ -851,6 +852,33 @@ function createSlot(): Slot {
       }
       event.preventDefault();
       return false;
+    }
+    if (
+      !IS_ANDROID && event.type === "keydown" && event.key === "Enter" &&
+      !event.repeat && !event.shiftKey && !event.ctrlKey && !event.altKey && !event.metaKey &&
+      !isAltScreen(slot) && adapter?.isLeafFocused(leafId) &&
+      !adapter.isLeafBusy(leafId) && !adapter.isLeafBlocks(leafId) &&
+      adapter.getSessionInfo?.(leafId)?.atPrompt === true
+    ) {
+      const buf = slot.term.buffer.active;
+      const line = buf.getLine(buf.cursorY + buf.baseY);
+      if (line && !line.isWrapped && caretAtLineEnd(slot)) {
+        const input = extractCurrentPromptInput(line.translateToString(true), buf.cursorX).trim();
+        const source = input.startsWith("ssh") ? captureLeafAttachment(leafId) : null;
+        if (source?.env.kind === "local") {
+          const offer = manualSshOffer(input, () =>
+            slot.currentLeafId === leafId && source.current(),
+          );
+          if (offer) {
+            toast(t("ssh.newConnection"), {
+              id: `manual-ssh-${leafId}`,
+              description: offer.name,
+              duration: 10000,
+              action: { label: t("tabs.newTab"), onClick: offer.open },
+            });
+          }
+        }
+      }
     }
     return true;
   });
