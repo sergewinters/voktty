@@ -285,6 +285,83 @@ async function chooseDirectShell(connection, probe, refresh) {
   }
 }
 
+const passwordField = () => document.querySelector('[role="dialog"] input[type="password"]');
+
+async function answerKeyPrompt(profile, answer, settled, step) {
+  const field = await waitForPanel(step, () => passwordField() || settled());
+  if (settled()) {
+    stage = step + "early";
+    throw new Error("SSH operation ended before prompt");
+  }
+  stage = step + "identity";
+  if (field.value || !field.closest('[role="dialog"]').textContent.includes(profile.identityFile))
+    throw new Error("Unexpected SSH prompt");
+  if (answer === null) {
+    field.form.querySelector('button[type="button"]').click();
+  } else {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, answer);
+    flushSync(() => field.dispatchEvent(new Event("input", { bubbles: true })));
+    field.form.querySelector('button[type="submit"]').click();
+  }
+  await waitForPanel("keydismiss", () => !field.isConnected);
+}
+
+async function checkEncryptedProject(environment, reopened) {
+  const { root: path, sessionId, connection } = environment;
+  const current = () => remoteSessions.snapshot().some((entry) =>
+    entry.sessionId === sessionId && entry.key.profileId === connection.id && !entry.closing);
+  stage = "encryptedmemory";
+  const client = createNativeMemoryPresentation(createRemoteMemoryTransport({
+    path, environment, source: "terminal:encrypted",
+  }));
+  try {
+    const selection = await client.select(path, environment, { inspectAncestors: true });
+    await client.inspect(selection);
+    const snapshot = await client.documents(selection, path);
+    if (!snapshot.filesRead || snapshot.root !== path || !current())
+      throw new Error("Missing encrypted project kit");
+  } finally {
+    await client.close();
+  }
+
+  await invoke("workspace_authorize", { path, workspace: { kind: "local" } });
+  let visible = true;
+  const pasted = [];
+  const upload = () => uploadAttachments(sessionId, [path + "/sample.png"],
+    () => visible && current(), (text) => {
+      pasted.push(text);
+      return true;
+    });
+  const clipboard = () => clipboardAttachment(environment, () => visible && current());
+  if (reopened) {
+    // Repeated pre-auth cancellations accumulate OpenSSH source penalties.
+    const transfer = await (await fetch("/prior")).text() ? clipboard : upload;
+    async function switchPanel() {
+      await waitForPanel("switchpanel", passwordField);
+      visible = false;
+      await waitForPanel("switchdismiss", () => !passwordField());
+    }
+    const [cancelled] = await Promise.all([transfer(), switchPanel()]);
+    if (cancelled || pasted.length || !current()) throw new Error("Attachment survived panel switch");
+    visible = true;
+  }
+  for (const transfer of [upload, clipboard]) {
+    let settled = false;
+    const step = transfer === upload ? "fileprompt" : "imageprompt";
+    async function confirmTransfer() {
+      await answerKeyPrompt(connection, "fixture only", () => settled, step);
+      await waitForPanel("transfer", () => settled || passwordField());
+      if (!settled || passwordField()) throw new Error("Repeated attachment prompt");
+    }
+    const [value] = await Promise.all([
+      transfer().finally(() => { settled = true; }), confirmTransfer(),
+    ]);
+    if (!value) throw new Error("Missing encrypted attachment");
+    if (typeof value === "string") pasted.push(value);
+  }
+  await checkAttachmentPty(environment, pasted);
+}
+
 async function checkEncryptedManager(path) {
   const profile = {
     id: "encrypted", name: "Encrypted fixture", host: "127.0.0.2",
@@ -298,6 +375,7 @@ async function checkEncryptedManager(path) {
     for (const answers of [[null], ["incorrect", "fixture only"], ["fixture only"]]) {
       stage = "encrypted";
       let held;
+      let environment;
       let settled = false;
       let failure;
       const opening = connectWithSessionPicker(
@@ -307,13 +385,12 @@ async function checkEncryptedManager(path) {
           held = await openHeldRemoteSession("workspace", selected.id, selected, path);
           const decoder = new TextDecoder();
           let output = "";
+          environment = { kind: "ssh", connection: selected, root: path, sessionId: held.session_id };
           const pty = await openPty(100, 24, {
             onData(bytes) {
               output = (output + decoder.decode(bytes, { stream: true })).slice(-4096);
             },
-          }, path, false, undefined, undefined, {
-            kind: "ssh", connection: selected, root: path, sessionId: held.session_id,
-          });
+          }, path, false, undefined, undefined, environment);
           try {
             await pty.write("printf 'MANAGED_%s\\n' READY\r");
             await waitForPanel("managedpty", () => output.includes("MANAGED_READY"));
@@ -322,26 +399,17 @@ async function checkEncryptedManager(path) {
           }
         },
       ).catch((error) => { failure = error; }).finally(() => { settled = true; });
-      const input = () => document.querySelector('[role="dialog"] input[type="password"]');
       try {
         for (const answer of answers) {
-          const field = await waitForPanel("keyprompt", () => input() || settled);
-          if (settled || field.value || !field.closest('[role="dialog"]').textContent.includes(profile.identityFile))
-            throw new Error("Unexpected SSH prompt");
-          if (answer === null) {
-            field.form.querySelector('button[type="button"]').click();
-          } else {
-            Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, answer);
-            flushSync(() => field.dispatchEvent(new Event("input", { bubbles: true })));
-            field.form.querySelector('button[type="submit"]').click();
-          }
-          await waitForPanel("keydismiss", () => !field.isConnected);
+          await answerKeyPrompt(profile, answer, () => settled,
+            answer === null ? "cancelprompt" : answers.length === 1 ? "reopenprompt" : "retryprompt");
         }
-        await waitForPanel("keycount", () => settled || input(), 15000);
-        if (!settled || input()) throw new Error("Repeated SSH prompt");
+        await waitForPanel("keycount", () => settled || passwordField(), 15000);
+        if (!settled || passwordField()) throw new Error("Repeated SSH prompt");
         await opening;
         if (answers[0] === null ? !failure || held : failure || !held)
           throw new Error("Unexpected encrypted connection result");
+        if (held) await checkEncryptedProject(environment, answers.length === 1);
       } finally {
         if (held) await closeRemoteSessionById("workspace", held.session_id);
       }
