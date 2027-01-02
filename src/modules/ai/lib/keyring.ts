@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { notifyCredentialChanged } from "@/modules/ai/lib/credentialEvents";
 import {
   getProvider,
   KEYRING_SERVICE,
@@ -52,6 +53,7 @@ export async function setKey(provider: ProviderId, key: string): Promise<void> {
     account: getProvider(provider).keyringAccount,
     password: trimmed,
   });
+  await notifyCredentialChanged(`provider:${provider}`);
 }
 
 export async function clearKey(provider: ProviderId): Promise<void> {
@@ -64,6 +66,7 @@ export async function clearKey(provider: ProviderId): Promise<void> {
   } catch {
     // already absent — fine
   }
+  await notifyCredentialChanged(`provider:${provider}`);
 }
 
 export async function getAllKeys(): Promise<ProviderKeys> {
@@ -121,6 +124,7 @@ export async function setCustomEndpointKey(
     account: compatKeyringAccount(endpointId),
     password: trimmed,
   });
+  await notifyCredentialChanged(`endpoint:${endpointId}`);
 }
 
 export async function clearCustomEndpointKey(
@@ -132,6 +136,7 @@ export async function clearCustomEndpointKey(
       account: compatKeyringAccount(endpointId),
     });
   } catch {}
+  await notifyCredentialChanged(`endpoint:${endpointId}`);
 }
 
 export async function getAllCustomEndpointKeys(

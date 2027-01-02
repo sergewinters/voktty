@@ -15,6 +15,7 @@ import {
 } from "@/modules/ai/config";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 import { onKeysChanged } from "@/modules/settings/store";
+import { onCredentialChanged } from "@/modules/ai/lib/credentialEvents";
 import { t } from "@/modules/i18n";
 import { isRemoteProjectPath } from "@/modules/harness/lib/recents";
 import {
@@ -496,6 +497,16 @@ export function ensureApiRegistered(): void {
     void refreshApiCatalog();
   };
   void onKeysChanged(changed).catch(() => undefined);
+  void onCredentialChanged((id) => {
+    const endpoints = usePreferencesStore.getState().customEndpoints ?? [];
+    for (const [sessionId, { model }] of sessionTargets) {
+      const credential = model.startsWith(API_PROVIDER_MODEL_PREFIX)
+        ? `provider:${model.slice(API_PROVIDER_MODEL_PREFIX.length).split(":")[0]}`
+        : `endpoint:${endpointModel(model, endpoints).ep?.id}`;
+      if (credential === id) void forgetApiSession(sessionId).catch(() => {});
+    }
+    changed();
+  }).catch(() => undefined);
   usePreferencesStore.subscribe((state, previous) => {
     if (
       state.customEndpoints !== previous.customEndpoints ||

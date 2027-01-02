@@ -3,12 +3,19 @@ import type { ModelMessage } from "ai";
 import { usePreferencesStore } from "@/modules/settings/preferences";
 
 const fixture = vi.hoisted(() => ({
+  credentialChanged: (_id: string) => {},
   histories: [] as ModelMessage[][],
   active: null as AbortSignal | null,
   tools: [] as unknown[],
   fail: false,
   release: vi.fn(),
   lease: null as null | { target: { root: string; workspace: { kind: "ssh" }; shell: boolean } },
+}));
+vi.mock("@/modules/ai/lib/credentialEvents", () => ({
+  onCredentialChanged: async (cb: (id: string) => void) => {
+    fixture.credentialChanged = cb;
+    return () => {};
+  },
 }));
 vi.mock("@ai-sdk/openai-compatible", () => ({ createOpenAICompatible: () => () => ({}) }));
 vi.mock("@/modules/ai/lib/agent", () => ({
@@ -103,6 +110,33 @@ it("retires only the changed endpoint even when the catalog ID stays the same", 
   await expect(steerApiTurn(local)).rejects.toMatchObject({ name: "HarnessSteerRejectedError" });
   await forgetApiSession(local.sessionId);
   await forgetApiSession(gateway.sessionId);
+});
+
+it("retires pending work and history only for the rotated credential", async () => {
+  ensureApiRegistered();
+  usePreferencesStore.setState({
+    customEndpoints: [{ id: "rotate", name: "test", baseURL: "https://rotate.test", modelId: "m", contextLimit: 32000 }],
+  });
+  const input = {
+    sessionId: "rotation", model: "api:rotate:m", providerAccountId: "same",
+    cwd: "/project", runtimeMode: "supervised" as const, text: "original", onEvent: () => {},
+  };
+  await sendApiTurn(input);
+  fixture.active = null;
+  const pending = sendApiTurn({ ...input, text: "cancelled" });
+  try {
+    await vi.waitFor(() => expect(fixture.active).not.toBeNull());
+    fixture.credentialChanged("provider:rotate");
+    expect(fixture.active).toMatchObject({ aborted: false });
+    fixture.credentialChanged("endpoint:rotate");
+    expect(fixture.active).toMatchObject({ aborted: true });
+    await pending;
+    await expect(steerApiTurn(input)).rejects.toMatchObject({ name: "HarnessSteerRejectedError" });
+    await sendApiTurn({ ...input, text: "new" });
+    expect(fixture.histories[fixture.histories.length - 1]).toEqual([{ role: "user", content: "new" }]);
+  } finally {
+    await forgetApiSession(input.sessionId);
+  }
 });
 
 it("aborts pending work on endpoint removal and never redirects it to the fallback", async () => {
