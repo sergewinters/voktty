@@ -291,13 +291,17 @@ async function checkRemote(path) {
     snapshot = await client.documents(selection, path);
     if (!snapshot.filesRead || snapshot.root !== path)
       throw new Error("Missing kit");
-    stage = "attachments";
+    stage = "multiplexer";
     const active = () => remoteSessions.snapshot().find(
       (entry) => entry.key.profileId === connection.id && !entry.closing,
     )?.sessionId;
     const sessionId = active();
     if (sessionId === undefined) throw new Error("Missing SSH session");
     const current = () => active() === sessionId;
+    const probe = await invoke("ssh_list_multiplexer_sessions", { sessionId });
+    if (!current() || typeof probe.supported !== "boolean" || !Array.isArray(probe.sessions))
+      throw new Error("Missing session-bound multiplexer result");
+    stage = "attachments";
     await invoke("workspace_authorize", { path, workspace: { kind: "local" } });
     const pasted = [];
     const sent = await uploadAttachments(sessionId, [path + "/sample.png"], current, (text) => {

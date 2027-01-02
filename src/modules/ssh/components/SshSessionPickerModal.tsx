@@ -33,6 +33,7 @@ type Props = {
   onOpenChange: (open: boolean) => void;
   connection: (SshConnectionConfig & { name?: string }) | null;
   probe: RemoteMultiplexerProbe | null;
+  refresh?: () => Promise<RemoteMultiplexerProbe>;
   onCancel?: () => void;
   onSelect: (
     action: "attach" | "attach_force" | "grouped" | "new" | "none",
@@ -55,6 +56,7 @@ export function SshSessionPickerModal({
   onOpenChange,
   connection,
   probe: initialProbe,
+  refresh,
   onCancel,
   onSelect,
 }: Props) {
@@ -102,7 +104,7 @@ export function SshSessionPickerModal({
     if (!connection || refreshing) return;
     setRefreshing(true);
     try {
-      const updated = await probeSshMultiplexer(connection);
+      const updated = await (refresh ? refresh() : probeSshMultiplexer(connection));
       setCurrentProbe(updated);
     } catch {
       // Keep existing probe if refresh fails

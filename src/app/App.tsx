@@ -217,8 +217,8 @@ import type {
   WorkspaceDragSource,
   WorkspaceDropTarget,
 } from "@/modules/spaces/lib/workspaceDrag";
+import { connectWithSessionPicker, type RefreshSessions } from "@/modules/ssh/managedConnection";
 import {
-  probeSshMultiplexer,
   type RemoteMultiplexerProbe,
   type SshConnection,
   SshConnectionDialog,
@@ -331,10 +331,7 @@ import { useTrayCommands } from "@/app/hooks/useTrayCommands";
 import { useTabCloseGuards } from "./hooks/useTabCloseGuards";
 import { useWorkspaceSwitcher } from "./hooks/useWorkspaceSwitcher";
 import { useProjectTerminalRequests } from "@/app/hooks/useProjectTerminalRequests";
-import {
-  shouldPickSshMultiplexer,
-  type SshMultiplexerSelection,
-} from "@/modules/ssh/multiplexerSelection";
+import type { SshMultiplexerSelection } from "@/modules/ssh/multiplexerSelection";
 
 const RIGHT_PANEL_DEFAULT_WIDTH = 280;
 const RIGHT_PANEL_MIN_WIDTH = 180;
@@ -1742,6 +1739,8 @@ function DesktopApp() {
     useState<RemoteMultiplexerProbe | null>(null);
   const projectPickerRef = useRef<{
     owner: object;
+    key: string;
+    refresh?: RefreshSessions;
     resolve: (selection: SshMultiplexerSelection | null) => void;
   } | null>(null);
   const cancelProjectPicker = useCallback((owner?: object) => {
@@ -1752,10 +1751,10 @@ function DesktopApp() {
     pending.resolve(null);
   }, []);
   const pickProjectMultiplexer = useCallback(
-    (owner: object, connection: SshConnection, probe: RemoteMultiplexerProbe) => {
+    (owner: object, connection: SshConnection, probe: RemoteMultiplexerProbe, refresh?: RefreshSessions) => {
       cancelProjectPicker();
       return new Promise<SshMultiplexerSelection | null>((resolve) => {
-        projectPickerRef.current = { owner, resolve };
+        projectPickerRef.current = { owner, key: crypto.randomUUID(), resolve, refresh };
         setSessionPickerConn(connection);
         setSessionPickerProbe(probe);
         setSessionPickerOpen(true);
@@ -1865,6 +1864,11 @@ function DesktopApp() {
     onFailure: () => toast.error(t("settings.computerUse.installFailed")),
   });
 
+  const managerPickerOwner = useRef<object | null>(null);
+  useEffect(() => () => {
+    if (managerPickerOwner.current) cancelProjectPicker(managerPickerOwner.current);
+    managerPickerOwner.current = null;
+  }, [cancelProjectPicker]);
   const handleConnectSsh = useCallback(
     async (
       conn: SshConnection,
@@ -1873,10 +1877,20 @@ function DesktopApp() {
     ) => {
       const mode = conn.multiplexerMode ?? "auto";
       if (openTab && mode !== "none") {
-        let probe: RemoteMultiplexerProbe;
+        if (managerPickerOwner.current) cancelProjectPicker(managerPickerOwner.current);
+        const owner = {};
+        managerPickerOwner.current = owner;
+        const current = () => managerPickerOwner.current === owner;
         try {
-          probe = await probeSshMultiplexer(conn);
+          await connectWithSessionPicker(
+            conn,
+            forcePickSession,
+            current,
+            (probe, refresh) => pickProjectMultiplexer(owner, conn, probe, refresh),
+            (selected) => startSshConnectionRef.current(selected, openTab),
+          );
         } catch (err) {
+          if (!current()) return;
           // Connecting anyway would silently start a new session and hide
           // the ones already on the host, so the choice goes to the user.
           const targetLabel =
@@ -1894,22 +1908,14 @@ function DesktopApp() {
               onClick: () => void startSshConnection(conn, openTab),
             },
           });
-          return;
+        } finally {
+          if (current()) managerPickerOwner.current = null;
         }
-        if (
-          probe.supported &&
-          (forcePickSession || shouldPickSshMultiplexer(conn, probe))
-        ) {
-          cancelProjectPicker();
-          setSessionPickerConn(conn);
-          setSessionPickerProbe(probe);
-          setSessionPickerOpen(true);
-          return;
-        }
+        return;
       }
       await startSshConnection(conn, openTab);
     },
-    [cancelProjectPicker, startSshConnection, t],
+    [cancelProjectPicker, pickProjectMultiplexer, startSshConnection, t],
   );
   const handleConnectSshRef = useRef(handleConnectSsh);
   handleConnectSshRef.current = handleConnectSsh;
@@ -5668,6 +5674,8 @@ function DesktopApp() {
           />
 
           <SshSessionPickerModal
+            key={renderedProjectPicker?.key}
+            refresh={renderedProjectPicker?.refresh}
             open={sessionPickerOpen}
             onOpenChange={setSessionPickerOpen}
             connection={sessionPickerConn}
@@ -5683,17 +5691,6 @@ function DesktopApp() {
                 renderedProjectPicker.resolve({ action, sessionName });
                 return;
               }
-              if (!sessionPickerConn) return;
-              const modifiedConn: SshConnection = {
-                ...sessionPickerConn,
-                multiplexerMode:
-                  action === "none"
-                    ? "none"
-                    : sessionPickerConn.multiplexerMode || "auto",
-                activeMultiplexerSession: sessionName,
-                multiplexerAction: action === "none" ? undefined : action,
-              };
-              void startSshConnection(modifiedConn);
             }}
           />
 

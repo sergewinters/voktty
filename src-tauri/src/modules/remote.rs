@@ -2116,12 +2116,46 @@ pub async fn ssh_download_files(
     .map_err(|e| e.to_string())?
 }
 
+fn session_multiplexer_probe(result: &serde_json::Value) -> Result<RemoteMultiplexerProbe, String> {
+    let output = result["stdout"].as_str().unwrap_or_default();
+    if result["exit_code"] != 0
+        || result["timed_out"] != false
+        || result["cancelled"] != false
+        || result["truncated"] != false
+        || !matches!(
+            output.lines().next(),
+            Some("VOKTTY_MUX|tmux" | "VOKTTY_MUX|screen" | "VOKTTY_MUX|none")
+        )
+    {
+        return Err("Incomplete SSH multiplexer probe".into());
+    }
+    Ok(parse_multiplexer_probe(output))
+}
+
 #[tauri::command]
 pub async fn ssh_list_multiplexer_sessions(
     app: AppHandle,
     state: State<'_, RemoteState>,
-    connection: RemoteSshConnection,
+    connection: Option<RemoteSshConnection>,
+    session_id: Option<u64>,
 ) -> Result<RemoteMultiplexerProbe, String> {
+    let connection = match (connection, session_id) {
+        (None, Some(id)) => {
+            let session = remote_session(&state, id)?;
+            let request = RemoteRequest {
+                protocol: PROTOCOL_VERSION,
+                id: state.next_request_id("multiplexer"),
+                method: "exec.run".into(),
+                params: serde_json::json!({
+                    "command": MULTIPLEXER_PROBE_SCRIPT, "cwd": ".", "timeoutSecs": 10
+                }),
+            };
+            let response = remote_request_for_session(session, request).await?;
+            return session_multiplexer_probe(&response_result(response)?);
+        }
+        (Some(connection), None) => connection,
+        _ => return Err("Expected one SSH multiplexer target".into()),
+    };
     validate_connection(&connection)?;
     let conn_clone = connection.clone();
     let state = state.inner().clone();
@@ -4312,6 +4346,23 @@ mod tests {
         assert!(parsed.mem_total_bytes > 0);
         assert!(parsed.disk_total_bytes > 0);
         assert!(parsed.cpu_percent > 0.0);
+    }
+
+    #[test]
+    fn session_probe_rejects_incomplete_session_lists() {
+        let result = serde_json::json!({
+            "exit_code": 0, "timed_out": false, "cancelled": false, "truncated": false,
+            "stdout": "VOKTTY_MUX|tmux\nVOKTTY_SES|dev|1|0|0|0\n"
+        });
+        assert_eq!(
+            session_multiplexer_probe(&result).unwrap().sessions[0].name,
+            "dev"
+        );
+        for field in ["timed_out", "cancelled", "truncated", "exit_code", "stdout"] {
+            let mut failed = result.clone();
+            failed[field] = serde_json::json!(true);
+            assert!(session_multiplexer_probe(&failed).is_err());
+        }
     }
 
     #[test]
