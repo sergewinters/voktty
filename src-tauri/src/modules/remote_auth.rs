@@ -26,6 +26,30 @@ fn unambiguous_key(path: &str) -> bool {
     !path.is_empty() && path.len() < 100
 }
 
+fn key_path(message: &str, windows: bool) -> Option<String> {
+    let path = message
+        .trim_end()
+        .strip_prefix("Enter passphrase for key '")?
+        .strip_suffix("':")?;
+    normalized_key(path, windows)
+}
+
+fn normalized_key(path: &str, windows: bool) -> Option<String> {
+    if !unambiguous_key(path) {
+        return None;
+    }
+    // Only drive-absolute Windows paths have interchangeable separators here.
+    let drive = matches!(
+        path.as_bytes(),
+        [b'a'..=b'z' | b'A'..=b'Z', b':', b'/' | b'\\', ..]
+    );
+    Some(if windows && drive {
+        path.replace('\\', "/")
+    } else {
+        path.to_owned()
+    })
+}
+
 #[derive(Default)]
 pub(super) struct SavedCredentials {
     password: Option<(String, String)>,
@@ -52,10 +76,8 @@ impl SavedCredentials {
         });
         let passphrase = connection.passphrase.as_ref().and_then(|value| {
             let path = super::expand_tilde(connection.identity_file.as_deref()?);
-            if !unambiguous_key(&path) {
-                return None;
-            }
-            Some((format!("Enter passphrase for key '{path}':"), value.clone()))
+            let key = normalized_key(&path, cfg!(windows))?;
+            Some((key, value.clone()))
         });
         Self {
             password,
@@ -85,7 +107,7 @@ impl Attempts {
         let (used, value) = if let Some((_, value)) = credentials
             .passphrase
             .as_ref()
-            .filter(|(expected, _)| matches(expected))
+            .filter(|(expected, _)| key_path(message, cfg!(windows)).as_ref() == Some(expected))
         {
             (&mut self.passphrase, value)
         } else if let Some((_, value)) = credentials
@@ -129,7 +151,7 @@ struct Answers {
 const MAX_BOOTSTRAP_KEYS: usize = 8;
 
 struct KeyAnswer {
-    message: String,
+    path: String,
     value: String,
     reusable: bool,
 }
@@ -156,14 +178,13 @@ impl BootstrapAuth {
         if answers.cancelled {
             return None;
         }
-        let key = !confirm
-            && message
-                .trim_end()
-                .strip_prefix("Enter passphrase for key '")
-                .and_then(|path| path.strip_suffix("':"))
-                .is_some_and(unambiguous_key);
-        if key {
-            if let Some(index) = answers.keys.iter().position(|key| key.message == message) {
+        let key = if confirm {
+            None
+        } else {
+            key_path(message, cfg!(windows))
+        };
+        if let Some(path) = &key {
+            if let Some(index) = answers.keys.iter().position(|key| &key.path == path) {
                 let entry = &mut answers.keys[index];
                 if entry.reusable {
                     entry.reusable = false;
@@ -177,9 +198,11 @@ impl BootstrapAuth {
         let value = prompt();
         let mut answers = self.answers.lock().ok()?;
         if let Some(value) = &value {
-            if key && !value.is_empty() && answers.keys.len() < MAX_BOOTSTRAP_KEYS {
+            if let Some(path) =
+                key.filter(|_| !value.is_empty() && answers.keys.len() < MAX_BOOTSTRAP_KEYS)
+            {
                 answers.keys.push(KeyAnswer {
-                    message: message.to_owned(),
+                    path,
                     value: value.clone(),
                     reusable: false,
                 });
@@ -213,6 +236,38 @@ mod tests {
     use std::sync::Arc;
 
     const KEY: &str = "Enter passphrase for key 'test': ";
+
+    #[test]
+    fn windows_drive_separators_match_only_on_windows() {
+        let question = |path| format!("Enter passphrase for key '{path}': ");
+        let native = question(r"C:\Users\Me My\.ssh\id");
+        let slash = question("C:/Users/Me My/.ssh/id");
+        assert_eq!(key_path(&native, true), key_path(&slash, true));
+        assert_ne!(key_path(&native, false), key_path(&slash, false));
+        for other in [
+            r"D:\Users\Me My\.ssh\id",
+            r"C:\Users\me my\.ssh\id",
+            r"C:id",
+        ] {
+            assert_ne!(key_path(&native, true), key_path(&question(other), true));
+        }
+        assert_ne!(
+            key_path(&question(r"a\b"), true),
+            key_path(&question("a/b"), true)
+        );
+    }
+
+    #[test]
+    fn prompt_spacing_does_not_repeat_a_key_across_bootstrap_steps() {
+        let auth = BootstrapAuth::default();
+        auth.answer(KEY, false, || Some("entered".into()));
+        auth.next_process();
+        assert_eq!(
+            auth.answer(KEY.trim_end(), false, || panic!()).as_deref(),
+            Some("entered")
+        );
+        assert_eq!(auth.answer(KEY, false, || None), None);
+    }
 
     #[test]
     fn stopping_one_prompt_discards_its_answer_without_cancelling_another() {
