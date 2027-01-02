@@ -299,7 +299,7 @@ pub(crate) fn start_ssh_askpass_with_conn(
     state: &RemoteState,
     connection: Option<&RemoteSshConnection>,
 ) -> Result<Askpass, String> {
-    connection_askpass(app, state, connection, auth::Interaction::Interactive)
+    connection_askpass(app, state, connection, auth::Interaction::interactive())
 }
 
 fn connection_askpass(

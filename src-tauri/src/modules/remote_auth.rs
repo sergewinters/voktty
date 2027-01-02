@@ -132,7 +132,7 @@ impl Attempts {
 
 pub(super) enum Interaction {
     Background,
-    Interactive,
+    Interactive { cancelled: std::cell::Cell<bool> },
     Bootstrap(Weak<BootstrapAuth>),
 }
 
@@ -216,6 +216,12 @@ impl BootstrapAuth {
 }
 
 impl Interaction {
+    pub(super) fn interactive() -> Self {
+        Self::Interactive {
+            cancelled: Default::default(),
+        }
+    }
+
     pub(super) fn answer(
         &self,
         message: &str,
@@ -224,7 +230,14 @@ impl Interaction {
     ) -> Option<String> {
         match self {
             Self::Background => None,
-            Self::Interactive => prompt(),
+            Self::Interactive { cancelled } => {
+                if cancelled.get() {
+                    return None;
+                }
+                let answer = prompt();
+                cancelled.set(answer.is_none());
+                answer
+            }
             Self::Bootstrap(auth) => auth.upgrade()?.answer(message, confirm, prompt),
         }
     }
@@ -236,6 +249,24 @@ mod tests {
     use std::sync::Arc;
 
     const KEY: &str = "Enter passphrase for key 'test': ";
+
+    #[test]
+    fn cancelling_an_interactive_probe_stops_only_its_own_followup_prompts() {
+        let probe = Interaction::interactive();
+        let retry = Interaction::interactive();
+        assert_eq!(
+            probe.answer(KEY, false, || Some("wrong".into())).as_deref(),
+            Some("wrong")
+        );
+        assert_eq!(probe.answer(KEY, false, || None), None);
+        for (message, confirm) in [(KEY, false), ("Password:", false), ("Trust host?", true)] {
+            assert_eq!(probe.answer(message, confirm, || panic!()), None);
+        }
+        assert_eq!(
+            retry.answer(KEY, false, || Some("new".into())).as_deref(),
+            Some("new")
+        );
+    }
 
     #[test]
     fn windows_drive_separators_match_only_on_windows() {
