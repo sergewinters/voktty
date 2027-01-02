@@ -1,8 +1,10 @@
 use super::*;
+#[cfg(test)]
 use sha2::{Digest, Sha256};
+#[cfg(test)]
 use voktty_memory_local::coordination::AutoClaimsGuard;
 
-pub(super) struct Proposal<'a> {
+pub(in crate::modules::control::handoff) struct Proposal<'a> {
     pub project: &'a str,
     pub session: &'a str,
     pub agent: &'a str,
@@ -10,6 +12,7 @@ pub(super) struct Proposal<'a> {
 }
 
 impl Proposal<'_> {
+    #[cfg(test)]
     fn digest(&self) -> String {
         let fields = [self.project, self.session, self.agent, self.task];
         hex::encode(Sha256::digest(serde_json::to_vec(&fields).unwrap()))
@@ -24,6 +27,7 @@ impl Proposal<'_> {
         (id == self.session && matches.next().is_none()).then_some(worker)
     }
 
+    #[cfg(test)]
     pub(super) fn review(&self, entries: &mut Registry, lead: &CallerContext) -> String {
         entries
             .test_split(
@@ -37,6 +41,7 @@ impl Proposal<'_> {
     }
 }
 
+#[cfg(test)]
 pub(super) fn register_lead(entries: &mut Registry, project: &str) -> CallerContext {
     let token = "c".repeat(32);
     assert!(entries.register_agent(
@@ -52,6 +57,7 @@ pub(super) fn register_lead(entries: &mut Registry, project: &str) -> CallerCont
     }
 }
 
+#[cfg(test)]
 pub(super) fn decide<T>(
     state: &ControlState,
     registry: &WorkspaceRegistry,
@@ -60,16 +66,47 @@ pub(super) fn decide<T>(
     receipt: &str,
     decision: impl FnOnce() -> T,
 ) -> Option<T> {
-    let session = proposal.session;
     let project = proposal.project;
     let digest = proposal.digest();
     let assignment = (proposal.task, proposal.agent);
+    with_reservation(
+        state,
+        registry,
+        lead,
+        proposal,
+        |entries| {
+            entries.test_split(lead, project, digest.clone(), assignment, Some(receipt))?;
+            Some(())
+        },
+        decision,
+    )
+}
+
+pub(in crate::modules::control::handoff) fn matches_reservation(
+    state: &ControlState,
+    registry: &WorkspaceRegistry,
+    lead: &CallerContext,
+    proposal: &Proposal<'_>,
+) -> bool {
+    with_reservation(state, registry, lead, proposal, |_| Some(()), || ()).is_some()
+}
+
+fn with_reservation<T>(
+    state: &ControlState,
+    registry: &WorkspaceRegistry,
+    lead: &CallerContext,
+    proposal: &Proposal<'_>,
+    check: impl Fn(&mut Registry) -> Option<()>,
+    decision: impl FnOnce() -> T,
+) -> Option<T> {
+    let session = proposal.session;
+    let project = proposal.project;
     let (owner, registration, proof) = {
         let mut entries = state.0.agent_tokens.lock().ok()?;
         if state.0.shutting_down.load(Ordering::Acquire) {
             return None;
         }
-        entries.test_split(lead, project, digest.clone(), assignment, Some(receipt))?;
+        check(&mut entries)?;
         let owner = entries.unique_agent(lead, project)?;
         let worker = proposal.worker(&entries)?;
         if Arc::ptr_eq(owner, worker) {
@@ -105,7 +142,7 @@ pub(super) fn decide<T>(
         return None;
     }
     let _claim = finish().ok()?;
-    entries.test_split(lead, project, digest, assignment, Some(receipt))?;
+    check(&mut entries)?;
     if state.0.shutting_down.load(Ordering::Acquire) {
         return None;
     }

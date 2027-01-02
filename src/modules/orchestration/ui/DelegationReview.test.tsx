@@ -1,8 +1,13 @@
 // @vitest-environment happy-dom
+import { invoke } from "@tauri-apps/api/core";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import type { Session } from "@/modules/harness/lib/session";
+import {
+  clearLiveAgentRegistry,
+  registerLiveAgent,
+} from "@/modules/teams/lib/agentRegistry";
 import {
   parseReview,
   reviewAssessment,
@@ -14,6 +19,8 @@ vi.mock("@/modules/i18n", () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 vi.mock("@/modules/teams/lib/agentLauncher", () => ({ MAX_TEAM_AGENTS: 6 }));
+vi.mock("@/lib/platform", () => ({ IS_LINUX: true, IS_MAC: false }));
+vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
 
 const assignment = {
   id: "ui",
@@ -70,6 +77,87 @@ it("only reviews a single completed assistant offer in the latest turn", () => {
   ).toBeNull();
   s.blocks.push({ ...block, role: "user" });
   expect(reviewSource(s)).toBeNull();
+});
+
+it("checks a local reservation only on request and ignores a replaced worker's reply", async () => {
+  const project = "/existing";
+  const lead = {
+    sessionId: "chat",
+    agentName: "lead",
+    isOrchestrator: true,
+    projectPath: project,
+    agentToken: "a".repeat(32),
+    launchedAt: "now",
+    permissions: { canManageAgents: true },
+    role: "lead",
+  };
+  const worker = {
+    ...lead,
+    sessionId: "worker",
+    agentName: "alice",
+    agentToken: "b".repeat(32),
+    isOrchestrator: false,
+  };
+  const node = document.createElement("div");
+  const root = createRoot(node);
+  try {
+    registerLiveAgent(lead);
+    registerLiveAgent(worker);
+    act(() =>
+      root.render(
+        <DelegationReview session={session(project)} checkout={project} />,
+      ),
+    );
+    expect(node.textContent).toContain("reviewSplit.recover");
+    expect(node.textContent).not.toContain("reviewSplit.accept");
+    expect(invoke).not.toHaveBeenCalled();
+    const click = async () => {
+      await act(async () => {
+        node.querySelector<HTMLButtonElement>("details button")?.click();
+      });
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(true);
+    await click();
+    expect(invoke).toHaveBeenCalledWith("control_check_reservation", {
+      input: {
+        project,
+        sessionId: "chat",
+        agentToken: lead.agentToken,
+        workerSessionId: "worker",
+        agent: "alice",
+        taskId: "ui",
+      },
+    });
+    expect(node.textContent).toContain("reviewSplit.reservationMatched");
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("private diagnostic"));
+    await click();
+    expect(node.textContent).toContain("reviewSplit.reservationUnknown");
+    expect(node.textContent).not.toContain("private diagnostic");
+    let resolve!: (value: boolean) => void;
+    vi.mocked(invoke).mockReturnValueOnce(
+      new Promise<boolean>((done) => {
+        resolve = done;
+      }),
+    );
+    await click();
+    expect(node.textContent).toContain("reviewSplit.checkingReservation");
+    act(() => registerLiveAgent({ ...worker }));
+    await act(async () => resolve(true));
+    expect(node.textContent).not.toContain("reviewSplit.reservationMatched");
+    act(() =>
+      registerLiveAgent({
+        ...worker,
+        agentToken: "c".repeat(32),
+        isRemote: true,
+      }),
+    );
+    expect(node.querySelector("details button")).toBeNull();
+    expect(invoke).toHaveBeenCalledTimes(3);
+  } finally {
+    act(() => root.unmount());
+    clearLiveAgentRegistry();
+    vi.resetAllMocks();
+  }
 });
 
 it("rejects extra authority, missing evidence and unsafe paths", () => {

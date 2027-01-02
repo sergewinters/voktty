@@ -194,6 +194,87 @@ impl Registry {
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct ReservationQuery {
+    session_id: String,
+    agent_token: String,
+    project: String,
+    worker_session_id: String,
+    agent: String,
+    task_id: String,
+}
+
+impl ReservationQuery {
+    fn valid(&self) -> bool {
+        let path = Path::new(&self.project);
+        valid_session_id(&self.session_id)
+            && valid_agent_token(&self.agent_token)
+            && valid_session_id(&self.worker_session_id)
+            && self.worker_session_id != self.session_id
+            && voktty_workspace_kit::handoff_plan::valid_team_agent_name(&self.agent)
+            && self.project.len() <= 32768
+            && path.is_absolute()
+            && !path.components().any(|c| c == Component::ParentDir)
+            && !self.task_id.is_empty()
+            && self.task_id.trim() == self.task_id
+            && self.task_id.encode_utf16().count() <= 64
+            && !self.task_id.bytes().any(|byte| byte.is_ascii_control())
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn matches(self, state: &ControlState, registry: &WorkspaceRegistry) -> bool {
+        use super::assignment::reservation_admission::{matches_reservation, Proposal};
+        if !registry.is_authorized(Path::new(&self.project)) {
+            return false;
+        }
+        matches_reservation(
+            state,
+            registry,
+            &CallerContext {
+                session_id: Some(self.session_id),
+                agent_token: Some(self.agent_token),
+                pane_id: None,
+            },
+            &Proposal {
+                project: &self.project,
+                session: &self.worker_session_id,
+                agent: &self.agent,
+                task: &self.task_id,
+            },
+        )
+    }
+}
+
+#[tauri::command]
+pub(crate) async fn control_check_reservation(
+    window: tauri::Window,
+    input: ReservationQuery,
+) -> bool {
+    if window.label() != "main" || !input.valid() {
+        return false;
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        use tauri::Manager;
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        let Ok(slot) = SLOTS.try_acquire() else {
+            return false;
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            let _slot = slot;
+            input.matches(
+                &window.state::<ControlState>(),
+                &window.state::<WorkspaceRegistry>(),
+            )
+        })
+        .await
+        .unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    false
+}
+
 #[tauri::command]
 pub(crate) fn control_review_split(
     window: tauri::Window,
@@ -257,6 +338,33 @@ mod tests {
             Some(request(Action::Accept).project),
             Some("lead".into()),
         ));
+    }
+
+    #[test]
+    fn reservation_queries_reject_self_parent_paths_and_extra_authority() {
+        let mut input = serde_json::json!({
+            "sessionId":"lead", "agentToken":"a".repeat(32),
+            "project":request(Action::Accept).project,
+            "workerSessionId":"worker", "agent":"dev", "taskId":"T-42"
+        });
+        let valid = |value| {
+            serde_json::from_value::<ReservationQuery>(value).is_ok_and(|query| query.valid())
+        };
+        assert!(valid(input.clone()));
+        for (field, value) in [
+            ("workerSessionId", "lead"),
+            ("agent", "a/b"),
+            ("taskId", " T-42"),
+            ("project", "../other"),
+            ("workerToken", "extra"),
+            ("approved", "yes"),
+        ] {
+            let mut changed = input.clone();
+            changed[field] = value.into();
+            assert!(!valid(changed));
+        }
+        input["taskId"] = "x".repeat(65).into();
+        assert!(!valid(input));
     }
 
     #[test]

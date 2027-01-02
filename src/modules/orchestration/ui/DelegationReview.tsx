@@ -7,6 +7,7 @@ import {
 } from "@/modules/teams/lib/agentRegistry";
 import { MAX_TEAM_AGENTS } from "@/modules/teams/lib/agentLauncher";
 import SplitAcceptance from "./SplitAcceptance";
+import ReservationCheck from "./ReservationCheck";
 import {
   parseReview,
   rejectedScope,
@@ -152,6 +153,14 @@ function Review({
               </div>
             ))}
           </dl>
+          {edit === null && assessment.action === "recover" && task.owner && (
+            <ReservationCheck
+              project={project}
+              sessionId={sessionId}
+              agent={task.owner}
+              taskId={task.id}
+            />
+          )}
         </details>
       ))}
       <p>

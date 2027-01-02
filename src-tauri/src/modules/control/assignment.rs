@@ -201,9 +201,8 @@ pub(in crate::modules::control) fn route(
         ),
     }
 }
-#[cfg(test)]
 #[path = "reservation_admission.rs"]
-mod reservation_admission;
+pub(super) mod reservation_admission;
 
 #[cfg(test)]
 mod tests {
@@ -412,10 +411,15 @@ mod tests {
                 task: "T-42",
             };
             let receipt = proposal.review(&mut state.0.agent_tokens.lock().unwrap(), &lead);
+            assert_eq!(
+                reservation_admission::matches_reservation(state, registry, &lead, &proposal),
+                session == "next" && agent == "dev-2"
+            );
             reservation_admission::decide(state, registry, &lead, &proposal, &receipt, || ())
                 .is_some()
         };
         assert!(!eligible("session", "dev"));
+        assert!(!eligible("next", "dev"));
         assert!(eligible("next", "dev-2"));
         let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(record["agent"], "dev-2");
