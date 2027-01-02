@@ -485,6 +485,13 @@ mod tests {
             input.params["mode"] = mode.into();
             assert!(rejection(input.clone(), &workspace).contains("limits"));
         }
+        let mut claimed_free = input.clone();
+        claimed_free.params["model"] = "local".into();
+        claimed_free.params["copy"] = 1.into();
+        claimed_free.params["limits"] = serde_json::json!({
+            "credits": 0, "turns": 1, "duration": 1, "tools": []
+        });
+        assert!(rejection(claimed_free, &workspace).contains("limits"));
         assert!(rejection(input.clone(), &WorkspaceRegistry::default()).contains("registered"));
         let mut missing = input.clone();
         missing.params["project"] = serde_json::Value::Null;

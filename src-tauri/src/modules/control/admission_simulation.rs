@@ -1,4 +1,4 @@
-use super::limits::{Bounds, Budget};
+use super::limits::{Bounds, Budget, Policy};
 use super::tests::request;
 use super::*;
 use crate::modules::harness::host::LocalChildFixture;
@@ -18,6 +18,7 @@ struct Consent {
     issued: Instant,
     review: String,
     bounds: Bounds<'static>,
+    policy: Option<Policy<'static>>,
     reservation: Option<(&'static str, u64)>,
 }
 
@@ -32,7 +33,10 @@ struct Run {
 
 enum Event {
     Tick,
-    Turn { credits: u64, tool: &'static str },
+    Turn {
+        maximum: Option<u64>,
+        tool: Option<&'static str>,
+    },
     Partial(&'static str),
 }
 
@@ -44,7 +48,7 @@ struct Project {
     partial: HashMap<String, &'static str>,
     budget: Option<Budget>,
     adapter: Bounds<'static>,
-    allowed: &'static [&'static str],
+    policy: Option<Policy<'static>>,
     deadline: Instant,
     reservations: HashMap<&'static str, (&'static str, u64)>,
 }
@@ -84,7 +88,14 @@ impl Project {
                 duration: Some(Duration::from_secs(5)),
                 tools: Some(&["read"]),
             },
-            allowed: &["read"],
+            policy: Some(Policy {
+                per_assignment: Budget {
+                    credits: 5,
+                    turns: 1,
+                },
+                duration: Duration::from_secs(5),
+                tools: &["read"],
+            }),
             deadline: now + CONSENT_TTL,
             reservations: HashMap::from([("editor", ("editor", 1)), ("reader", ("reader", 1))]),
         }
@@ -96,6 +107,7 @@ impl Project {
             id.clone(),
             Consent {
                 bounds: self.adapter,
+                policy: self.policy,
                 reservation: self.reservations.get(assignment.task).copied(),
                 assignment,
                 issued: now,
@@ -112,6 +124,7 @@ impl Project {
         if self.running.is_some()
             || grant.assignment != *assignment
             || grant.bounds != self.adapter
+            || grant.policy != self.policy
             || !grant.reservation.is_some_and(|(owner, revision)| {
                 owner == assignment.worker
                     && self.reservations.get(assignment.task) == Some(&(owner, revision))
@@ -130,7 +143,7 @@ impl Project {
             budget.reserve(
                 self.adapter,
                 self.deadline.checked_duration_since(now)?,
-                self.allowed,
+                grant.policy?,
             )
         }) else {
             return false;
@@ -165,12 +178,7 @@ impl Project {
                 .checked_duration_since(run.started)
                 .is_some_and(|age| age < grant.bounds.duration.unwrap())
             || self.adapter != grant.bounds
-            || grant
-                .bounds
-                .tools
-                .unwrap()
-                .iter()
-                .any(|tool| !self.allowed.contains(tool))
+            || grant.policy != self.policy
             || self.reservations.get(grant.assignment.task) != grant.reservation.as_ref()
             || self
                 .registry
@@ -182,8 +190,8 @@ impl Project {
         }
         match event {
             Event::Tick => {}
-            Event::Turn { credits, tool } => {
-                let Some(next) = run.remaining.turn(credits, tool, grant.bounds) else {
+            Event::Turn { maximum, tool } => {
+                let Some(next) = run.remaining.turn(maximum, tool, grant.bounds) else {
                     run.stopping = true;
                     return false;
                 };
@@ -290,7 +298,10 @@ fn stop_waits_for_matching_exit_and_preserves_partial_work_across_reuse() {
 }
 
 fn turn(credits: u64, tool: &'static str) -> Event {
-    Event::Turn { credits, tool }
+    Event::Turn {
+        maximum: Some(credits),
+        tool: Some(tool),
+    }
 }
 
 #[test]
@@ -303,7 +314,9 @@ fn exceeding_either_run_limit_or_requesting_an_unapproved_tool_stops_work() {
     ] {
         let mut project = Project::new(now);
         project.adapter.turns = Some(turns);
-        project.allowed = &["read", "write"];
+        let policy = project.policy.as_mut().unwrap();
+        policy.per_assignment.turns = turns;
+        policy.tools = &["read", "write"];
         let job = assignment("editor");
         let id = project.consent(job.clone(), now);
         assert!(project.admit(&id, &job, now));
@@ -322,7 +335,10 @@ fn idle_runs_stop_at_the_deadline_or_when_authority_changes() {
     let now = Instant::now();
     let cases: &[fn(&mut Project)] = &[
         |p| p.registry.revoke("lead"),
-        |p| p.allowed = &[],
+        |p| p.policy = None,
+        |p| p.policy.as_mut().unwrap().tools = &[],
+        |p| p.policy.as_mut().unwrap().per_assignment.credits = 0,
+        |p| p.policy.as_mut().unwrap().duration = Duration::ZERO,
         |p| p.adapter.credits = None,
         |p| p.reservations.clear(),
         |p| p.deadline -= Duration::from_secs(26),
@@ -381,11 +397,87 @@ fn each_admission_charges_the_shared_budget_once_even_after_completion() {
 }
 
 #[test]
+fn shared_balance_does_not_authorize_an_expensive_or_long_assignment() {
+    let now = Instant::now();
+    let cases: &[fn(&mut Project)] = &[
+        |p| p.adapter.credits = Some(6),
+        |p| p.adapter.turns = Some(2),
+        |p| p.adapter.duration = Some(Duration::from_secs(6)),
+    ];
+    for change in cases {
+        let mut project = Project::new(now);
+        change(&mut project);
+        let job = assignment("editor");
+        let before = project.budget;
+        let id = project.consent(job.clone(), now);
+        assert!(!project.admit(&id, &job, now));
+        assert!(project.pending.contains_key(&id));
+        assert!(project.running.is_none());
+        assert_eq!(project.budget, before);
+    }
+}
+
+#[test]
+fn zero_budget_requires_a_known_free_assignment_and_still_charges_turns() {
+    let now = Instant::now();
+    let job = assignment("editor");
+    for maximum in [None, Some(1), Some(0)] {
+        let mut project = Project::new(now);
+        project.budget = Some(Budget {
+            credits: 0,
+            turns: 1,
+        });
+        let policy = project.policy.as_mut().unwrap();
+        policy.per_assignment.credits = 0;
+        policy.tools = &[];
+        project.adapter.credits = maximum;
+        project.adapter.tools = Some(&[]);
+        let id = project.consent(job.clone(), now);
+        let before = project.budget;
+        let admitted = project.admit(&id, &job, now);
+        assert_eq!(admitted, maximum == Some(0));
+        if !admitted {
+            assert_eq!(project.budget, before);
+            assert!(project.pending.contains_key(&id));
+            continue;
+        }
+        assert_eq!(project.budget.unwrap().turns, 0);
+        let free = || Event::Turn {
+            maximum: Some(0),
+            tool: None,
+        };
+        assert!(project.event(&id, now, free()));
+        assert!(!project.event(&id, now, free()));
+        assert!(project.running.as_ref().unwrap().stopping);
+    }
+}
+
+#[test]
+fn unknown_turn_cost_stops_work_without_charging_or_releasing_the_slot() {
+    let now = Instant::now();
+    let mut project = Project::new(now);
+    let job = assignment("editor");
+    let id = project.consent(job.clone(), now);
+    assert!(project.admit(&id, &job, now));
+    let before = project.running.as_ref().unwrap().remaining;
+    let unknown = Event::Turn {
+        maximum: None,
+        tool: Some("read"),
+    };
+    assert!(!project.event(&id, now, unknown));
+    assert!(!project.event(&id, now, turn(0, "read")));
+    let run = project.running.as_ref().unwrap();
+    assert!(run.stopping);
+    assert_eq!(run.remaining, before);
+}
+
+#[test]
 fn unknown_bounds_or_missing_evidence_never_consume_consent_or_budget() {
     let now = Instant::now();
     let job = assignment("editor");
     let cases: &[fn(&mut Project)] = &[
         |p| p.budget = None,
+        |p| p.policy = None,
         |p| p.adapter.credits = None,
         |p| p.adapter.turns = None,
         |p| p.adapter.duration = None,
@@ -412,7 +504,9 @@ fn waiting_work_rechecks_adapter_policy_time_and_reservation_generation() {
     let now = Instant::now();
     let cases: &[fn(&mut Project)] = &[
         |p| p.adapter.credits = Some(4),
-        |p| p.allowed = &[],
+        |p| p.policy.as_mut().unwrap().tools = &[],
+        |p| p.policy.as_mut().unwrap().per_assignment.turns = 0,
+        |p| p.policy = None,
         |p| p.reservations.clear(),
         |p| *p.reservations.get_mut("reader").unwrap() = ("other", 1),
         |p| *p.reservations.get_mut("reader").unwrap() = ("reader", 2),

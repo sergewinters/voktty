@@ -7,6 +7,13 @@ pub(super) struct Budget {
 }
 
 #[derive(Clone, Copy, PartialEq)]
+pub(super) struct Policy<'a> {
+    pub per_assignment: Budget,
+    pub duration: Duration,
+    pub tools: &'a [&'a str],
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Bounds<'a> {
     pub credits: Option<u64>,
     pub turns: Option<u32>,
@@ -19,7 +26,7 @@ impl Budget {
         self,
         bounds: Bounds<'_>,
         remaining: Duration,
-        allowed: &[&str],
+        policy: Policy<'_>,
     ) -> Option<(Self, Self)> {
         let duration = bounds.duration?;
         let reserved = Self {
@@ -27,9 +34,15 @@ impl Budget {
             turns: bounds.turns?,
         };
         if reserved.turns == 0
+            || reserved.turns > policy.per_assignment.turns
+            || reserved.credits > policy.per_assignment.credits
             || duration.is_zero()
+            || duration > policy.duration
             || duration > remaining
-            || bounds.tools?.iter().any(|tool| !allowed.contains(tool))
+            || bounds
+                .tools?
+                .iter()
+                .any(|tool| !policy.tools.contains(tool))
         {
             return None;
         }
@@ -40,12 +53,18 @@ impl Budget {
         Some((balance, reserved))
     }
 
-    pub(super) fn turn(self, credits: u64, tool: &str, bounds: Bounds<'_>) -> Option<Self> {
-        if !bounds.tools?.contains(&tool) {
+    pub(super) fn turn(
+        self,
+        maximum: Option<u64>,
+        tool: Option<&str>,
+        bounds: Bounds<'_>,
+    ) -> Option<Self> {
+        let allowed = bounds.tools?;
+        if tool.is_some_and(|name| !allowed.contains(&name)) {
             return None;
         }
         Some(Self {
-            credits: self.credits.checked_sub(credits)?,
+            credits: self.credits.checked_sub(maximum?)?,
             turns: self.turns.checked_sub(1)?,
         })
     }
