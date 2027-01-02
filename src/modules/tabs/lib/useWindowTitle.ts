@@ -34,7 +34,12 @@ export function useWindowTitle(
   explorerRoot: string | null,
   spaceName?: string | null,
 ): void {
-  const project = explorerRoot ? basename(explorerRoot) : "";
+  const remote = activeTab?.kind === "terminal" && activeTab.workspaceEnv?.kind === "ssh"
+    ? activeTab.workspaceEnv.connection
+    : null;
+  const project = remote
+    ? remote.name.trim() || remote.host
+    : explorerRoot ? basename(explorerRoot) : "";
   const label = tabLabel(activeTab);
   const focused =
     spaceName && label ? `${spaceName} · ${label}` : spaceName || label;
