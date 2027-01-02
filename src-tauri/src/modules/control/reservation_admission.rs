@@ -26,7 +26,13 @@ impl Proposal<'_> {
 
     pub(super) fn review(&self, entries: &mut Registry, lead: &CallerContext) -> String {
         entries
-            .test_split(lead, self.project, self.digest(), None)
+            .test_split(
+                lead,
+                self.project,
+                self.digest(),
+                (self.task, self.agent),
+                None,
+            )
             .unwrap()
     }
 }
@@ -57,12 +63,13 @@ pub(super) fn decide<T>(
     let session = proposal.session;
     let project = proposal.project;
     let digest = proposal.digest();
+    let assignment = (proposal.task, proposal.agent);
     let (owner, registration, proof) = {
         let mut entries = state.0.agent_tokens.lock().ok()?;
         if state.0.shutting_down.load(Ordering::Acquire) {
             return None;
         }
-        entries.test_split(lead, project, digest.clone(), Some(receipt))?;
+        entries.test_split(lead, project, digest.clone(), assignment, Some(receipt))?;
         let owner = entries.unique_agent(lead, project)?;
         let worker = proposal.worker(&entries)?;
         if Arc::ptr_eq(owner, worker) {
@@ -98,7 +105,7 @@ pub(super) fn decide<T>(
         return None;
     }
     let _claim = finish().ok()?;
-    entries.test_split(lead, project, digest, Some(receipt))?;
+    entries.test_split(lead, project, digest, assignment, Some(receipt))?;
     if state.0.shutting_down.load(Ordering::Acquire) {
         return None;
     }

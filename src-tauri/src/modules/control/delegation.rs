@@ -1,5 +1,6 @@
 use super::*;
 use crate::modules::workspace::WorkspaceRegistry;
+use sha2::{Digest, Sha256};
 use std::path::{Component, Path};
 
 const VALIDITY: Duration = Duration::from_secs(120);
@@ -59,6 +60,42 @@ pub(super) struct Split {
     issued: Instant,
 }
 
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+struct AssignmentRef {
+    id: String,
+    owner: Option<String>,
+    model: Option<String>,
+}
+
+fn review_digest(scope: &str, assignments: &[AssignmentRef]) -> Option<String> {
+    let valid = |value: &str, limit| {
+        !value.is_empty()
+            && value == value.trim()
+            && value.encode_utf16().count() <= limit
+            && !value.bytes().any(|byte| byte.is_ascii_control())
+    };
+    if scope.len() != 64
+        || !scope.bytes().all(|b| b.is_ascii_hexdigit())
+        || !(2..=6).contains(&assignments.len())
+    {
+        return None;
+    }
+    for (index, task) in assignments.iter().enumerate() {
+        if !valid(&task.id, 64)
+            || assignments[..index]
+                .iter()
+                .any(|previous| previous.id == task.id)
+            || task.owner.as_deref().is_some_and(|s| !valid(s, 128))
+            || task.model.as_deref().is_some_and(|s| !valid(s, 128))
+        {
+            return None;
+        }
+    }
+    let bytes = serde_json::to_vec(&("split-review-v1", scope, assignments)).ok()?;
+    Some(hex::encode(Sha256::digest(bytes)))
+}
+
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct Request {
@@ -66,6 +103,7 @@ pub(crate) struct Request {
     agent_token: String,
     project: String,
     digest: String,
+    assignments: Vec<AssignmentRef>,
     action: Action,
 }
 
@@ -84,11 +122,10 @@ impl Registry {
         owner.agent_name.as_ref()?;
         if owner.project.as_ref() != Some(&input.project)
             || !constant_time_eq(owner.token.as_bytes(), input.agent_token.as_bytes())
-            || input.digest.len() != 64
-            || !input.digest.bytes().all(|b| b.is_ascii_hexdigit())
         {
             return None;
         }
+        let digest = review_digest(&input.digest, &input.assignments)?;
         self.splits.retain(|_, split| {
             now.checked_duration_since(split.issued)
                 .is_some_and(|age| age < VALIDITY)
@@ -108,7 +145,7 @@ impl Registry {
                 self.splits.insert(
                     session,
                     Split {
-                        digest: input.digest,
+                        digest,
                         id: id.clone(),
                         issued: now,
                     },
@@ -117,7 +154,7 @@ impl Registry {
             }
             Action::Inspect(ref id) | Action::Revoke(ref id) => {
                 let split = self.splits.get(&session)?;
-                if split.id != *id || split.digest != input.digest {
+                if split.id != *id || split.digest != digest {
                     return None;
                 }
                 if matches!(input.action, Action::Revoke(_)) {
@@ -136,6 +173,7 @@ impl Registry {
         caller: &CallerContext,
         project: &str,
         digest: String,
+        assignment: (&str, &str),
         receipt: Option<&str>,
     ) -> Option<String> {
         self.review_split(
@@ -144,6 +182,7 @@ impl Registry {
                 agent_token: caller.agent_token.clone()?,
                 project: project.into(),
                 digest,
+                assignments: tests::assignments(assignment),
                 action: receipt.map_or(Action::Accept, |id| Action::Inspect(id.into())),
             },
             Instant::now(),
@@ -185,12 +224,28 @@ pub(crate) fn control_review_split(
 mod tests {
     use super::*;
 
+    pub(super) fn assignments((id, owner): (&str, &str)) -> Vec<AssignmentRef> {
+        vec![
+            AssignmentRef {
+                id: id.into(),
+                owner: Some(owner.into()),
+                model: Some("local".into()),
+            },
+            AssignmentRef {
+                id: "docs".into(),
+                owner: None,
+                model: None,
+            },
+        ]
+    }
+
     pub(super) fn request(action: Action) -> Request {
         Request {
             session_id: "lead".into(),
             agent_token: "a".repeat(32),
             project: if cfg!(windows) { "C:/kit" } else { "/kit" }.into(),
             digest: "b".repeat(64),
+            assignments: assignments(("T-42", "dev")),
             action,
         }
     }
@@ -202,6 +257,62 @@ mod tests {
             Some(request(Action::Accept).project),
             Some("lead".into()),
         ));
+    }
+
+    #[test]
+    fn review_binds_ordered_task_references_even_with_the_same_client_digest() {
+        let mut registry = Registry::default();
+        register(&mut registry, "lead", "a");
+        let now = Instant::now();
+        let id = registry.review_split(request(Action::Accept), now).unwrap();
+        let inspect = || request(Action::Inspect(id.clone()));
+        for change in ["owner", "model", "id", "order"] {
+            let mut input = inspect();
+            match change {
+                "owner" => input.assignments[0].owner = None,
+                "model" => input.assignments[0].model = Some("other".into()),
+                "id" => input.assignments[0].id = "T-43".into(),
+                _ => input.assignments.reverse(),
+            }
+            assert!(registry.review_split(input, now).is_none());
+        }
+        let mut revoke = request(Action::Revoke(id.clone()));
+        revoke.assignments[0].owner = Some("other".into());
+        assert!(registry.review_split(revoke, now).is_none());
+        assert_eq!(registry.review_split(inspect(), now), Some(id.clone()));
+    }
+
+    #[test]
+    fn invalid_assignments_cannot_replace_a_review_or_supply_authority() {
+        let mut registry = Registry::default();
+        register(&mut registry, "lead", "a");
+        let now = Instant::now();
+        let id = registry.review_split(request(Action::Accept), now).unwrap();
+        for change in ["one", "seven", "duplicate", "blank", "long", "control"] {
+            let mut input = request(Action::Accept);
+            match change {
+                "one" => input.assignments.truncate(1),
+                "seven" => {
+                    for i in 0..5 {
+                        input.assignments.push(AssignmentRef {
+                            id: i.to_string(),
+                            ..input.assignments[0].clone()
+                        });
+                    }
+                }
+                "duplicate" => input.assignments[0].id = "docs".into(),
+                "blank" => input.assignments[0].owner = Some(" ".into()),
+                "long" => input.assignments[0].id = "a".repeat(65),
+                _ => input.assignments[0].model = Some("bad\nmodel".into()),
+            }
+            assert!(registry.review_split(input, now).is_none());
+        }
+        assert_eq!(registry.splits["lead"].id, id);
+        for field in ["budget", "tools", "approved", "sessionId", "reservation"] {
+            let mut value = serde_json::json!({"id":"T-42","owner":"dev","model":"local"});
+            value[field] = true.into();
+            assert!(serde_json::from_value::<AssignmentRef>(value).is_err());
+        }
     }
 
     #[test]

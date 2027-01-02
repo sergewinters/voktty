@@ -5,11 +5,22 @@ import {
   getLiveAgentBySessionId,
   subscribeTeamRegistry,
 } from "@/modules/teams/lib/agentRegistry";
+import type { ReviewDraft } from "../model/delegationReview";
 
-type Props = { project: string; sessionId: string; scope: string };
+type Props = {
+  project: string;
+  sessionId: string;
+  scope: string;
+  tasks: readonly Pick<ReviewDraft["tasks"][number], "id" | "owner" | "model">[];
+};
 type Action = "accept" | { inspect: string } | { revoke: string };
 
-export default function SplitAcceptance({ project, sessionId, scope }: Props) {
+export default function SplitAcceptance({
+  project,
+  sessionId,
+  scope,
+  tasks,
+}: Props) {
   const { t } = useTranslation();
   const read = () => getLiveAgentBySessionId(sessionId);
   const owner = useSyncExternalStore(subscribeTeamRegistry, read, read);
@@ -40,12 +51,14 @@ export default function SplitAcceptance({ project, sessionId, scope }: Props) {
     let receipt: string | null = null;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let digest: string;
+    const assignments = tasks.map(({ id, owner, model }) => ({ id, owner, model }));
     const request = (action: Action) =>
       invoke<string | null>("control_review_split", {
         input: {
           sessionId,
           project,
           agentToken: owner.agentToken,
+          assignments,
           digest,
           action,
         },

@@ -168,6 +168,7 @@ function Review({
           sessionId={sessionId}
           project={project}
           scope={JSON.stringify([id, identity, draft])}
+          tasks={draft.tasks}
         />
       )}
       {edit !== null && (

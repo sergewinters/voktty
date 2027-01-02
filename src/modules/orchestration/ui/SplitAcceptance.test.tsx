@@ -25,13 +25,23 @@ const owner = {
   permissions: { canManageAgents: true },
 };
 
+const assignments = [
+  { id: "T-42", owner: "dev", model: "local" },
+  { id: "docs", owner: null, model: null },
+];
+
 function fixture() {
   const node = document.createElement("div");
   const root = createRoot(node);
   const render = (scope: string) =>
     act(() =>
       root.render(
-        <SplitAcceptance project="/team" sessionId="lead" scope={scope} />,
+        <SplitAcceptance
+          project="/team"
+          sessionId="lead"
+          scope={scope}
+          tasks={assignments.map((task) => ({ ...task, goal: "private" }))}
+        />,
       ),
     );
   const click = () => act(() => node.querySelector("button")?.click());
@@ -74,16 +84,26 @@ it.each(["revoke", "scope", "replace"])(
         sessionId: "lead",
         project: "/team",
         agentToken: owner.agentToken,
+        assignments,
         digest: expect.stringMatching(/^[a-f0-9]{64}$/),
         action: "accept",
       },
+    });
+    expect(invoke).toHaveBeenNthCalledWith(2, "control_review_split", {
+      input: expect.objectContaining({
+        assignments,
+        action: { inspect: "receipt" },
+      }),
     });
     if (change === "revoke") click();
     if (change === "scope") render("second proposal");
     if (change === "replace") act(() => registerLiveAgent({ ...owner }));
     expect(node.textContent).not.toContain("reviewSplit.accepted");
     expect(invoke).toHaveBeenLastCalledWith("control_review_split", {
-      input: expect.objectContaining({ action: { revoke: "receipt" } }),
+      input: expect.objectContaining({
+        assignments,
+        action: { revoke: "receipt" },
+      }),
     });
     close();
   },
