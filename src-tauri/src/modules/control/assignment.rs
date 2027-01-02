@@ -400,11 +400,23 @@ mod tests {
         assert!(!send(caller, ReservationAction::Accept(id.clone())).ok);
         assert!(accept(id.clone()).ok);
         assert!(!accept(id).ok);
-        let eligible = |worker| {
-            reservation_admission::decide(state, registry, worker, project, "T-42", || ()).is_some()
+        let lead = reservation_admission::register_lead(
+            &mut state.0.agent_tokens.lock().unwrap(),
+            project,
+        );
+        let eligible = |session, agent| {
+            let proposal = reservation_admission::Proposal {
+                project,
+                session,
+                agent,
+                task: "T-42",
+            };
+            let receipt = proposal.review(&mut state.0.agent_tokens.lock().unwrap(), &lead);
+            reservation_admission::decide(state, registry, &lead, &proposal, &receipt, || ())
+                .is_some()
         };
-        assert!(!eligible(caller));
-        assert!(eligible(&next));
+        assert!(!eligible("session", "dev"));
+        assert!(eligible("next", "dev-2"));
         let record: serde_json::Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
         assert_eq!(record["agent"], "dev-2");
         assert_eq!(record["owner"], "next");

@@ -129,6 +129,32 @@ impl Registry {
     }
 }
 
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+impl Registry {
+    pub(super) fn test_split(
+        &mut self,
+        caller: &CallerContext,
+        project: &str,
+        digest: String,
+        receipt: Option<&str>,
+    ) -> Option<String> {
+        self.review_split(
+            Request {
+                session_id: caller.session_id.clone()?,
+                agent_token: caller.agent_token.clone()?,
+                project: project.into(),
+                digest,
+                action: receipt.map_or(Action::Accept, |id| Action::Inspect(id.into())),
+            },
+            Instant::now(),
+        )
+    }
+
+    pub(super) fn expire_test_split(&mut self, session: &str) {
+        self.splits.get_mut(session).unwrap().issued -= VALIDITY;
+    }
+}
+
 #[tauri::command]
 pub(crate) fn control_review_split(
     window: tauri::Window,

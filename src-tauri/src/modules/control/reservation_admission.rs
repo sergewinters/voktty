@@ -1,22 +1,76 @@
 use super::*;
+use sha2::{Digest, Sha256};
 use voktty_memory_local::coordination::AutoClaimsGuard;
+
+pub(super) struct Proposal<'a> {
+    pub project: &'a str,
+    pub session: &'a str,
+    pub agent: &'a str,
+    pub task: &'a str,
+}
+
+impl Proposal<'_> {
+    fn digest(&self) -> String {
+        let fields = [self.project, self.session, self.agent, self.task];
+        hex::encode(Sha256::digest(serde_json::to_vec(&fields).unwrap()))
+    }
+
+    fn worker<'a>(&self, entries: &'a Registry) -> Option<&'a Arc<Registration>> {
+        let mut matches = entries.sessions.iter().filter(|(_, entry)| {
+            entry.project.as_deref() == Some(self.project)
+                && entry.agent_name.as_deref() == Some(self.agent)
+        });
+        let (id, worker) = matches.next()?;
+        (id == self.session && matches.next().is_none()).then_some(worker)
+    }
+
+    pub(super) fn review(&self, entries: &mut Registry, lead: &CallerContext) -> String {
+        entries
+            .test_split(lead, self.project, self.digest(), None)
+            .unwrap()
+    }
+}
+
+pub(super) fn register_lead(entries: &mut Registry, project: &str) -> CallerContext {
+    let token = "c".repeat(32);
+    assert!(entries.register_agent(
+        "lead".into(),
+        token.clone(),
+        Some(project.into()),
+        Some("lead".into()),
+    ));
+    CallerContext {
+        session_id: Some("lead".into()),
+        agent_token: Some(token),
+        pane_id: None,
+    }
+}
 
 pub(super) fn decide<T>(
     state: &ControlState,
     registry: &WorkspaceRegistry,
-    worker: &CallerContext,
-    project: &str,
-    task: &str,
+    lead: &CallerContext,
+    proposal: &Proposal<'_>,
+    receipt: &str,
     decision: impl FnOnce() -> T,
 ) -> Option<T> {
-    let session = worker.session_id.as_deref()?;
-    let (registration, proof) = {
-        let entries = state.0.agent_tokens.lock().ok()?;
+    let session = proposal.session;
+    let project = proposal.project;
+    let digest = proposal.digest();
+    let (owner, registration, proof) = {
+        let mut entries = state.0.agent_tokens.lock().ok()?;
         if state.0.shutting_down.load(Ordering::Acquire) {
             return None;
         }
+        entries.test_split(lead, project, digest.clone(), Some(receipt))?;
+        let owner = entries.unique_agent(lead, project)?;
+        let worker = proposal.worker(&entries)?;
+        if Arc::ptr_eq(owner, worker) {
+            return None;
+        }
         (
-            entries.unique_agent(worker, project)?.clone(),
+            owner.clone(),
+            worker.clone(),
             entries.holdings.get(session)?.clone(),
         )
     };
@@ -30,30 +84,39 @@ pub(super) fn decide<T>(
         .prepare_reservation_check(
             root,
             &access,
-            task,
+            proposal.task,
             &proof,
             (session, registration.agent_name.as_deref()?),
         )
         .ok()?;
-    let entries = state.0.agent_tokens.lock().ok()?;
+    let mut entries = state.0.agent_tokens.lock().ok()?;
     if state.0.shutting_down.load(Ordering::Acquire)
-        || !Arc::ptr_eq(entries.unique_agent(worker, project)?, &registration)
+        || !Arc::ptr_eq(entries.unique_agent(lead, project)?, &owner)
+        || !Arc::ptr_eq(proposal.worker(&entries)?, &registration)
         || entries.holdings.get(session)? != &proof
     {
         return None;
     }
     let _claim = finish().ok()?;
+    entries.test_split(lead, project, digest, Some(receipt))?;
+    if state.0.shutting_down.load(Ordering::Acquire) {
+        return None;
+    }
     Some(decision())
 }
 
 #[test]
-fn waiting_for_a_claim_rechecks_the_exact_worker_before_spending() {
+fn waiting_for_a_claim_rechecks_both_registrations_and_review_before_spending() {
     for change in [
         "replace",
         "revoke",
         "duplicate",
         "proof",
         "shutdown",
+        "lead revoked",
+        "lead replaced",
+        "review replaced",
+        "review expired",
         "unchanged",
     ] {
         let (_dir, registry, root) = tests::workspace();
@@ -84,6 +147,43 @@ fn waiting_for_a_claim_rechecks_the_exact_worker_before_spending() {
         };
         let review = publish(None).review;
         assert!(publish(Some(review)).reserved);
+        let proposal = Proposal {
+            project,
+            session: "session",
+            agent: "dev",
+            task: "T-42",
+        };
+        if change == "unchanged" {
+            let other = tempfile::tempdir().unwrap();
+            let other_root = registry.authorize(other.path()).unwrap();
+            let foreign = Proposal {
+                project: other_root.to_str().unwrap(),
+                ..proposal
+            };
+            let (lead, receipt) = {
+                let mut entries = state.0.agent_tokens.lock().unwrap();
+                let lead = register_lead(&mut entries, foreign.project);
+                assert!(foreign.worker(&entries).is_none());
+                let receipt = foreign.review(&mut entries, &lead);
+                (lead, receipt)
+            };
+            assert!(decide(&state, &registry, &lead, &proposal, &receipt, || ()).is_none());
+            state.0.agent_tokens.lock().unwrap().revoke("lead");
+        }
+        let (lead, receipt) = {
+            let mut entries = state.0.agent_tokens.lock().unwrap();
+            let lead = register_lead(&mut entries, project);
+            let changed = Proposal {
+                task: "T-43",
+                ..proposal
+            };
+            let other = changed.review(&mut entries, &lead);
+            drop(entries);
+            assert!(decide(&state, &registry, &lead, &proposal, &other, || ()).is_none());
+            let mut entries = state.0.agent_tokens.lock().unwrap();
+            let receipt = proposal.review(&mut entries, &lead);
+            (lead, receipt)
+        };
         let claim = AutoClaimsGuard::acquire(&root, "other", None).unwrap();
         let original = state.0.agent_tokens.lock().unwrap().sessions["session"].clone();
         let baseline = Arc::strong_count(&original);
@@ -91,7 +191,7 @@ fn waiting_for_a_claim_rechecks_the_exact_worker_before_spending() {
         let mut consent = Some("T-42");
         let admitted = std::thread::scope(|scope| {
             let pending = scope.spawn(|| {
-                decide(&state, &registry, &worker, project, "T-42", || {
+                decide(&state, &registry, &lead, &proposal, &receipt, || {
                     assert!(root.join(".voktty/locks/claims.lock").exists());
                     assert!(state.0.agent_tokens.try_lock().is_err());
                     assert_eq!(consent.take(), Some("T-42"));
@@ -116,6 +216,16 @@ fn waiting_for_a_claim_rechecks_the_exact_worker_before_spending() {
                     "duplicate" => register(&mut entries, "copy", "b"),
                     "proof" => entries.holdings.get_mut("session").unwrap().clear(),
                     "shutdown" => state.0.shutting_down.store(true, Ordering::Release),
+                    "lead revoked" => entries.revoke("lead"),
+                    "lead replaced" => {
+                        let split = entries.splits.remove("lead").unwrap();
+                        register_lead(&mut entries, project);
+                        entries.splits.insert("lead".into(), split);
+                    }
+                    "review replaced" => {
+                        proposal.review(&mut entries, &lead);
+                    }
+                    "review expired" => entries.expire_test_split("lead"),
                     "unchanged" => {}
                     _ => unreachable!(),
                 }
