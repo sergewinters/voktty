@@ -16,6 +16,9 @@ import { ProjectMemoryButton } from "@/modules/workspace-kit/components/ProjectM
 import { t } from "@/modules/i18n";
 import { remotePath } from "@/modules/connections/model/remoteProjects";
 import { listen } from "@tauri-apps/api/event";
+import { invoke } from "@tauri-apps/api/core";
+import { openPty } from "@/modules/terminal/lib/pty-bridge";
+import { clipboardAttachment, uploadAttachments } from "@/modules/terminal/lib/terminalAttachments";
 
 async function waitForPanel(step, find, timeout = 9000) {
   stage = step;
@@ -216,6 +219,37 @@ async function expectCancelled(operation) {
   throw new Error("Unexpected memory result");
 }
 
+async function checkAttachmentPty(environment, pasted) {
+  stage = "attachmentpty";
+  if (pasted.length !== 2 || pasted.some((text) =>
+    !/^\/tmp\/voktty-attachments-65534\/[a-f0-9]{64}\.png $/.test(text)))
+    throw new Error("Missing remote PNG path");
+  let output = "";
+  const decoder = new TextDecoder();
+  const pty = await openPty(160, 24, {
+    onData(bytes) {
+      output = (output + decoder.decode(bytes, { stream: true })).slice(-8192);
+    },
+  }, environment.root, false, undefined, undefined, {
+    ...environment,
+    connection: { ...environment.connection, multiplexerMode: "none" },
+  });
+  try {
+    // Read the two pasted paths as data. The fixture supplies Enter separately.
+    await pty.write("printf 'READY_%s\\n' PNG; read -r file image && cmp sample.png \"$file\" && sha256sum -- \"$file\" \"$image\"\r");
+    await waitForPanel(stage, () => output.includes("READY_PNG"));
+    for (const text of pasted) await pty.write(text);
+    await pty.write("\r");
+    await waitForPanel(stage, () => pasted.every((text) => {
+      const path = text.trimEnd();
+      const digest = path.slice(-68, -4);
+      return output.includes(digest + "  " + path);
+    }));
+  } finally {
+    await pty.close();
+  }
+}
+
 let stage = "registration";
 async function checkRemote(path) {
   stage = "selection";
@@ -257,6 +291,23 @@ async function checkRemote(path) {
     snapshot = await client.documents(selection, path);
     if (!snapshot.filesRead || snapshot.root !== path)
       throw new Error("Missing kit");
+    stage = "attachments";
+    const active = () => remoteSessions.snapshot().find(
+      (entry) => entry.key.profileId === connection.id && !entry.closing,
+    )?.sessionId;
+    const sessionId = active();
+    if (sessionId === undefined) throw new Error("Missing SSH session");
+    const current = () => active() === sessionId;
+    await invoke("workspace_authorize", { path, workspace: { kind: "local" } });
+    const pasted = [];
+    const sent = await uploadAttachments(sessionId, [path + "/sample.png"], current, (text) => {
+      pasted.push(text);
+      return true;
+    });
+    if (!sent) throw new Error("Missing file transfer");
+    stage = "clipboard";
+    pasted.push(await clipboardAttachment({ ...environment, sessionId }, current));
+    await checkAttachmentPty({ ...environment, sessionId }, pasted);
     stage = "history";
     await expectCancelled(client.history(selection, path, null));
     await checkMemoryPanel(target, snapshot);

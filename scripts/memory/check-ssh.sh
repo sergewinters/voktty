@@ -96,6 +96,10 @@ if [[ ${VOKTTY_MEMORY_MUSL:-0} == 1 ]]; then
 fi
 runuser -u memoryfixture -- env -i PATH=/usr/bin:/bin HOME=/tmp/fixture \
   VOKTTY_MEMORY_DESKTOP_SSH=1 VOKTTY_MEMORY_MUSL="${VOKTTY_MEMORY_MUSL:-0}" \
-  xvfb-run -a dbus-run-session -- \
-  node scripts/memory/check-desktop-observation.mjs
+  xvfb-run -a dbus-run-session -- bash -eu -o pipefail -c '
+    printf %s iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII= |
+      base64 -d > /tmp/fixture/sample.png
+    xclip -selection clipboard -target image/png -in /tmp/fixture/sample.png
+    exec node scripts/memory/check-desktop-observation.mjs
+  '
 ISOLATED

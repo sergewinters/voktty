@@ -293,6 +293,7 @@ async function check(previous) {
 
 try {
   await mkdir(project);
+  if (sshFixture) await writeFile(join(project, "sample.png"), await readFile("/tmp/fixture/sample.png"));
   await mkdir(state, { mode: 0o700, recursive: true });
   await execute(cli, ["memory", "init"], { cwd: project, env, timeout: 12000 });
   evidence = await prepareHandoff();

@@ -551,7 +551,7 @@ session, a live SSH host or a real provider.
 ## Checking project memory over OpenSSH
 
 On Linux x86_64 with OpenSSH client and server, iproute2, util-linux,
-Xvfb, xauth, D-Bus, Python 3.8 or newer and the Desktop development dependencies,
+Xvfb, xauth, xclip, D-Bus, Python 3.8 or newer and the Desktop development dependencies,
 run the following from the repository root in a trusted checkout. The runner
 needs root to create private mount, PID and network namespaces.
 
@@ -569,6 +569,11 @@ reads the bound context. The client and server share a temporary project.
 The runner then starts the Desktop restart check below with the debug helper.
 On each launch the test view selects a project initialized by the current CLI,
 reads documents over SSH and checks that local history is unavailable.
+The isolated X display holds a one-pixel PNG. The desktop uploads the fixture
+file and the clipboard image through the terminal attachment APIs. A PTY on
+the same SSH session reads both pasted paths and checks the file contents and
+SHA-256 digests. The fixture supplies Enter separately. This exercises the
+transfer and PTY APIs without simulating keyboard events or a specific AI CLI.
 It opens the Memory dialog for both a terminal path and a Harness remote URI,
 selects two documents in Browse and compares their text with the SSH snapshot.
 Removing the target must close the dialog. Disconnecting the profile while
