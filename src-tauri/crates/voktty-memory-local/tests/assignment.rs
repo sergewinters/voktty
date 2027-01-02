@@ -54,7 +54,7 @@ fn reviewed_transfer_preserves_slots_and_rejects_changed_or_replayed_evidence() 
     let kit = root.join(".voktty").join("kit.json");
     let mut config: serde_json::Value = serde_json::from_slice(&fs::read(&kit).unwrap()).unwrap();
     config["policies"]["resources"] = json!([{"name":"build","slots":1}]);
-    fs::write(kit, config.to_string()).unwrap();
+    fs::write(&kit, config.to_string()).unwrap();
     let input = json!({
         "role":"dev","limits":"src","deliverables":"patch","budget":"1h","verification":"unit",
         "reservation":{"agent":"dev","task":"T-42","owner":"first","paths":["src"],
@@ -96,6 +96,46 @@ fn reviewed_transfer_preserves_slots_and_rejects_changed_or_replayed_evidence() 
         replace: false,
         after_staging: None,
     };
+    let check = |task: &str, evidence: &str, owner: &str, agent: &str| {
+        control.prepare_reservation_check(root, &restricted, task, evidence, (owner, agent))
+    };
+    for (task, evidence, owner, agent) in [
+        ("T-41", proof.as_str(), "first", "dev"),
+        ("T-42", "stale", "first", "dev"),
+        ("T-42", &proof, "other", "dev"),
+        ("T-42", &proof, "first", "other"),
+    ] {
+        assert!(check(task, evidence, owner, agent).is_err());
+        assert_eq!(entries(), initial);
+    }
+    let verify = || check("T-42", &proof, "first", "dev").unwrap();
+    let pending = verify();
+    let config_bytes = fs::read(&kit).unwrap();
+    fs::write(&kit, config.to_string() + "\n").unwrap();
+    assert!(pending().is_err());
+    fs::write(&kit, config_bytes).unwrap();
+    #[cfg(unix)]
+    {
+        let pending = verify();
+        let saved = locks.with_file_name("previous-locks");
+        fs::rename(&locks, &saved).unwrap();
+        fs::create_dir(&locks).unwrap();
+        assert!(pending().is_err());
+        fs::remove_dir(&locks).unwrap();
+        fs::rename(saved, &locks).unwrap();
+    }
+    drop(verify());
+    assert_eq!(entries(), initial);
+    let held = verify()().unwrap();
+    assert!(control.read_reservations(root, &access).is_err());
+    drop(held);
+    assert_eq!(entries(), initial);
+    assert_eq!(fs::read_to_string(path).unwrap(), original);
+    let pending = verify();
+    fs::write(path, format!("{original}\n")).unwrap();
+    assert!(pending().is_err());
+    assert_eq!(entries(), initial);
+    fs::write(path, &original).unwrap();
     assert!(control
         .prepare_reservation_transfer(root, &restricted, "T-42", &proof, ("second", "dev-2"))
         .is_err());
@@ -163,6 +203,8 @@ fn reviewed_transfer_preserves_slots_and_rejects_changed_or_replayed_evidence() 
     }
     let publish_transfer = transfer().unwrap();
     let next = publish_transfer().unwrap();
+    assert!(check("T-42", &proof, "first", "dev").is_err());
+    drop(check("T-42", &next, "second", "dev-2").unwrap()().unwrap());
     assert_ne!(proof, next);
     assert!(transfer().is_err());
     let records = control.read_reservations(root, &access).unwrap();

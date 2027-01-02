@@ -11,6 +11,19 @@ use voktty_workspace_kit::{
 };
 
 type AssignmentResult = Result<(BTreeMap<String, u32>, String), ReadError>;
+type ReservationResult = Result<(Guard, Option<String>), ReadError>;
+
+/// Keeps cooperating writers out during the caller's short admission decision.
+/// This is not permission to start a process or to use any tools.
+#[must_use]
+pub struct ReservationGuard {
+    _guard: Guard,
+}
+
+enum ReservationAction<'a> {
+    Check(&'a str, &'a str),
+    Transfer(&'a str, &'a str),
+}
 
 fn provenance(
     project: &PinnedDirectory,
@@ -159,6 +172,29 @@ impl crate::DiscoveryControl {
         }))
     }
 
+    /// Prepare outside the session registry lock. Recheck the live registration
+    /// and its native publication proof under that lock before calling finish.
+    pub fn prepare_reservation_check<'a>(
+        &self,
+        root: &'a Path,
+        access: &'a (impl MemoryReadAccess + MemoryWriteAccess),
+        task: &str,
+        expected: &str,
+        (owner, agent): (&str, &str),
+    ) -> Result<impl FnOnce() -> Result<ReservationGuard, ReadError> + 'a, ReadError> {
+        let finish = self.prepare_reservation(
+            root,
+            access,
+            task,
+            expected,
+            ReservationAction::Check(owner, agent),
+        )?;
+        Ok(move || {
+            let (guard, _) = finish()?;
+            Ok(ReservationGuard { _guard: guard })
+        })
+    }
+
     pub fn prepare_reservation_transfer<'a>(
         &self,
         root: &'a Path,
@@ -167,6 +203,24 @@ impl crate::DiscoveryControl {
         expected: &str,
         successor: (&str, &str),
     ) -> Result<impl FnOnce() -> Result<String, ReadError> + 'a, ReadError> {
+        let finish = self.prepare_reservation(
+            root,
+            access,
+            task,
+            expected,
+            ReservationAction::Transfer(successor.0, successor.1),
+        )?;
+        Ok(move || finish()?.1.ok_or(ReadError::InvalidInput))
+    }
+
+    fn prepare_reservation<'a>(
+        &self,
+        root: &'a Path,
+        access: &'a (impl MemoryReadAccess + MemoryWriteAccess),
+        task: &str,
+        expected: &str,
+        action: ReservationAction<'_>,
+    ) -> Result<impl FnOnce() -> ReservationResult + 'a, ReadError> {
         if !root.is_absolute() || root.parent().is_none() || !access.allows_workspace_root(root) {
             return Err(ReadError::Denied);
         }
@@ -189,7 +243,8 @@ impl crate::DiscoveryControl {
         let claim = locks.join(crate::coordination::CLAIMS_LOCK_FILE);
         if !access.allows_create(&claim)
             || !access.allows_remove_staging(&claim)
-            || !access.allows_replace(&locks.join(&name))
+            || (matches!(action, ReservationAction::Transfer(..))
+                && !access.allows_replace(&locks.join(&name)))
             || !access.allows_read(&claim)
             || kit.child("locks", access, &phase)?.is_none()
         {
@@ -223,29 +278,53 @@ impl crate::DiscoveryControl {
                 .filter(|r| r.reservation.task == task)
                 .count()
                 != 1
-            || records.iter().any(|r| r.reservation.owner == successor.0)
         {
             return Err(ReadError::Busy);
         }
-        next.reservation.owner = successor.0.to_owned();
-        next.reservation.agent = successor.1.to_owned();
-        next.reservation.updated_at =
-            crate::coordination::utc_iso_timestamp(std::time::SystemTime::now());
-        voktty_workspace_kit::validate_reservation(&next.reservation)
-            .map_err(ReadError::Contract)?;
-        let payload = serde_json::to_string(&next).map_err(|_| ReadError::InvalidInput)?;
-        let proof = provenance(&project, &kit, &config, &payload)?;
+        let replacement = match action {
+            ReservationAction::Check(owner, agent) => {
+                if next.reservation.owner != owner || next.reservation.agent != agent {
+                    return Err(ReadError::Denied);
+                }
+                None
+            }
+            ReservationAction::Transfer(owner, agent) => {
+                if records.iter().any(|r| r.reservation.owner == owner) {
+                    return Err(ReadError::Busy);
+                }
+                next.reservation.owner = owner.to_owned();
+                next.reservation.agent = agent.to_owned();
+                next.reservation.updated_at =
+                    crate::coordination::utc_iso_timestamp(std::time::SystemTime::now());
+                voktty_workspace_kit::validate_reservation(&next.reservation)
+                    .map_err(ReadError::Contract)?;
+                let payload = serde_json::to_string(&next).map_err(|_| ReadError::InvalidInput)?;
+                let proof = provenance(&project, &kit, &config, &payload)?;
+                Some((payload, proof))
+            }
+        };
         Ok(move || {
             project.verify(access, &phase)?;
             kit.verify(access, &phase)?;
             if !access.allows_workspace_root(root)
+                || !kit
+                    .child("locks", access, &phase)?
+                    .is_some_and(|dir| dir.directory.identity() == guard.locks.identity())
                 || guard.locks.revision().map_err(|_| ReadError::Io)? != revision
                 || !matches!(kit.directory.read_text(&kit.path,"kit.json",access,&phase)?,PathFact::File{text:current} if current==config)
             {
                 return Err(ReadError::StaleRoot);
             }
-            guard.replace(&locks, &name, &text, &payload, access, &phase)?;
-            Ok(proof)
+            if let Some((payload, proof)) = replacement {
+                guard.replace(&locks, &name, &text, &payload, access, &phase)?;
+                return Ok((guard, Some(proof)));
+            }
+            if !matches!(guard.locks.read_text(&locks, &name, access, &phase)?, PathFact::File { text: current } if current == text)
+                || !guard.current()
+            {
+                return Err(ReadError::StaleRoot);
+            }
+            Ok((guard, None))
         })
     }
 }
