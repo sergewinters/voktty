@@ -551,7 +551,8 @@ session, a live SSH host or a real provider.
 ## Checking project memory over OpenSSH
 
 On Linux x86_64 with OpenSSH client and server, iproute2, util-linux,
-Xvfb, xauth, xclip, D-Bus, Python 3.8 or newer and the Desktop development dependencies,
+Xvfb, xauth, xclip, libXtst, D-Bus, Python 3.8 or newer, PyGObject with GTK 3
+and GdkX11 for `/usr/bin/python3`, and the Desktop development dependencies,
 run the following from the repository root in a trusted checkout. The runner
 needs root to create private mount, PID and network namespaces.
 
@@ -572,8 +573,11 @@ reads documents over SSH and checks that local history is unavailable.
 The isolated X display holds a one-pixel PNG. The desktop uploads the fixture
 file and the clipboard image through the terminal attachment APIs. A PTY on
 the same SSH session reads both pasted paths and checks the file contents and
-SHA-256 digests. The fixture supplies Enter separately. This exercises the
-transfer and PTY APIs without simulating keyboard events or a specific AI CLI.
+SHA-256 digests. On the first launch, the fixture also mounts an xterm pane
+on the SSH session without a passphrase. XTest sends Ctrl+V and drags the
+PNG from a GTK window onto the pane. The remote shell reads the resulting
+paths and checks both digests. The fixture supplies Enter separately.
+It exercises a shell without starting an AI CLI.
 It opens the Memory dialog for both a terminal path and a Harness remote URI,
 selects two documents in Browse and compares their text with the SSH snapshot.
 Removing the target must close the dialog. Disconnecting the profile while

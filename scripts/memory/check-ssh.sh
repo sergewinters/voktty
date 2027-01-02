@@ -108,6 +108,7 @@ runuser -u memoryfixture -- env -i PATH=/usr/bin:/bin HOME=/tmp/fixture \
     printf %s iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII= |
       base64 -d > /tmp/fixture/sample.png
     xclip -selection clipboard -target image/png -in /tmp/fixture/sample.png
+    /usr/bin/python3 scripts/memory/terminal-gestures.py &
     exec node scripts/memory/check-desktop-observation.mjs
   '
 ISOLATED

@@ -1,4 +1,8 @@
-import { createElement } from "react";
+import { createElement, useLayoutEffect, useRef } from "react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { ThemeProvider } from "@/modules/theme";
+import { useTerminalSession, disposeSession } from "@/modules/terminal/lib/useTerminalSession";
+import { useTerminalFileDrop } from "@/modules/terminal/lib/useTerminalFileDrop";
 import { flushSync } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { useControlBridge } from "@/modules/control/useControlBridge";
@@ -420,6 +424,51 @@ async function checkEncryptedManager(path) {
   }
 }
 
+async function checkTerminalGestures(environment) {
+  stage = "gesturewindow";
+  await getCurrentWindow().show();
+  await getCurrentWindow().setFocus();
+  const leafId = 812;
+  const panel = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(panel);
+  let terminal;
+  function Pane() {
+    const container = useRef(null);
+    useTerminalFileDrop();
+    const session = useTerminalSession({
+      leafId, container, visible: true, workspaceEnv: environment, initialCwd: environment.root,
+    });
+    useLayoutEffect(() => { terminal = session; }, [session]);
+    return createElement("div", {
+      ref: container, "data-pane-leaf": leafId,
+      style: { position: "fixed", inset: 0, zIndex: 100 },
+    });
+  }
+  try {
+    flushSync(() => root.render(createElement(ThemeProvider, null, createElement(Pane))));
+    await waitForPanel("gesturepty", () => {
+      stage = "gesture" + (terminal?.connectionStatus || "absent");
+      return terminal?.connectionStatus === "ready";
+    });
+    const buffer = () => terminal.getBuffer()?.replace(/\n/g, "") || "";
+    terminal.write("printf 'INPUT_%s\\n' READY; read -r image file && cmp sample.png \"$file\" && sha256sum -- \"$image\" \"$file\"\r");
+    await waitForPanel("gestureready", () => buffer().includes("INPUT_READY"));
+    terminal.focus();
+    const paths = () => buffer().match(/\/tmp\/voktty-attachments-65534\/[a-f0-9]{64}\.png/g) ?? [];
+    await fetch("/gestures", { method: "POST" });
+    await waitForPanel("nativepaste", () => paths().length === 1);
+    await fetch("/drag", { method: "POST" });
+    const pair = await waitForPanel("nativedrop", () => paths().length === 2 && paths());
+    terminal.write("\r");
+    await waitForPanel("gesturehash", () => pair.every((path) =>
+      buffer().includes(path.slice(-68, -4) + "  " + path)));
+  } finally {
+    root.unmount();
+    disposeSession(leafId);
+    panel.remove();
+  }
+}
+
 async function checkRemote(path) {
   await checkEncryptedManager(path);
   stage = "selection";
@@ -482,6 +531,11 @@ async function checkRemote(path) {
     stage = "clipboard";
     pasted.push(await clipboardAttachment({ ...environment, sessionId }, current));
     await checkAttachmentPty({ ...environment, sessionId }, pasted);
+    if (!(await (await fetch("/prior")).text())) {
+      await checkTerminalGestures({
+        ...environment, sessionId, connection: { ...connection, multiplexerMode: "none" },
+      });
+    }
     stage = "history";
     await expectCancelled(client.history(selection, path, null));
     await checkMemoryPanel(target, snapshot);

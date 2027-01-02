@@ -145,6 +145,13 @@ const server = createServer((req, res) => {
   }
   if (req.method === "POST" && req.headers.origin === origin && registration) {
     const current = registration;
+    if (sshFixture && (req.url === "/gestures" || req.url === "/drag")) {
+      void writeFile("/tmp/fixture" + req.url, "", { flag: "wx" }).then(
+        () => res.end(),
+        (error) => { current.reject(error); res.writeHead(500).end(); },
+      );
+      return;
+    }
     if (req.url === "/partial" || req.url === "/restore") {
       const path = join(project, ".voktty/plans/oversized-fixture.md");
       const change = req.url === "/partial"
@@ -201,7 +208,7 @@ async function check(previous) {
   const exited = once(child, "exit");
   const timer = setTimeout(
     () => registration.reject(new Error("Desktop startup timeout")),
-    sshFixture && previous ? 115000 : 45000,
+    sshFixture ? (previous ? 115000 : 75000) : 45000,
   );
   try {
     const token = await Promise.race([
